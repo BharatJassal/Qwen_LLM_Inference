@@ -89,7 +89,7 @@ class BatchEngine:
 
     def advance(self, slot, t):
         req = self.slots[slot]
-        if req.cancelled or t == self.config.eos_token_id or req.count >= req.max_tokens:
+        if req.cancelled or t in self.config.eos_token_ids or req.count >= req.max_tokens:
             self.finish(slot)
             return
         req.out.put(t)

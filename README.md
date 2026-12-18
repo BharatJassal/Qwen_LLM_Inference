@@ -285,7 +285,7 @@ pip install torch --index-url https://download.pytorch.org/whl/cu126   # NVIDIA 
 pip install -r requirements.txt
 python download_model.py
 
-uvicorn src.app:app --port 8000
+uvicorn src.app:app --port 8000    # chat UI at http://localhost:8000/ui
 # or: docker build -t qwen-inference . && docker run -p 8000:8000 qwen-inference
 ```
 

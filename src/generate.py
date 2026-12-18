@@ -8,7 +8,7 @@ def greedy(token_ids, weights, config, max_new_tokens):
         logits, _ = forward(token_ids, weights, config)
         next_token_logits = logits[0, -1, :]
         next_token = torch.argmax(next_token_logits)
-        if next_token.item() == config.eos_token_id:
+        if next_token.item() in config.eos_token_ids:
             break
         next_token_reshape = next_token.unsqueeze(0).unsqueeze(0)
         token_ids = torch.cat([token_ids, next_token_reshape], dim=1)
@@ -22,7 +22,7 @@ def greedy_cached(token_ids, weights, config, max_new_tokens):
     next_token = torch.argmax(logits[0, -1, :])
 
     for _ in range(max_new_tokens):
-        if next_token.item() == config.eos_token_id:
+        if next_token.item() in config.eos_token_ids:
             break
         generated.append(next_token.item())
         next_input = next_token.view(1, 1)
@@ -68,7 +68,7 @@ def stream_sample(token_ids, weights, config, max_new_tokens, temperature, top_p
     next_token = sample(logits[0, -1, :], temperature, top_p)
 
     for _ in range(max_new_tokens):
-        if next_token.item() == config.eos_token_id:
+        if next_token.item() in config.eos_token_ids:
             break
         yield next_token.item()
 
@@ -122,7 +122,7 @@ def stream_graph(token_ids, weights, config, max_new_tokens, pick):
 
     for _ in range(max_new_tokens):
         t = tok.item()
-        if t == config.eos_token_id:
+        if t in config.eos_token_ids:
             break
         yield t
         graph.replay()

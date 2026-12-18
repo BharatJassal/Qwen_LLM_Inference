@@ -30,7 +30,7 @@ def sample_cached(ids, w, n, temperature, top_p):
     out = []
     t = sample(logits[0, -1, :], temperature, top_p)
     for _ in range(n):
-        if t.item() == cfg.eos_token_id:
+        if t.item() in cfg.eos_token_ids:
             break
         out.append(t.item())
         logits, cache = forward(t.view(1, 1), w, cfg, cache)

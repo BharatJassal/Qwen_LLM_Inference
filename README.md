@@ -4,6 +4,8 @@ An inference engine for **Qwen2.5-0.5B-Instruct** written from scratch: it loads
 
 On a GTX 1080 Ti it decodes **285 tok/s with INT8 weights, 1.4x llama.cpp and 4x Hugging Face transformers**, and serves concurrent requests with continuous batching at up to 521 tok/s combined.
 
+**[Watch it race llama.cpp and Hugging Face](https://bharatjassal.github.io/Qwen_LLM_Inference/)**
+
 ![Decode speed vs Hugging Face and llama.cpp](benchmark/baselines.svg)
 
 **What's inside**

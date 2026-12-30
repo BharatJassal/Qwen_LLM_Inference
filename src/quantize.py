@@ -9,9 +9,8 @@ def quantize_weight(w):
     return w_quantized, scales
 
 def dequantize_weight(w_int, scales):
-    w_int = w_int.to(torch.float32)
-    w_dequantized = w_int * scales
-    return w_dequantized
+    # on a GPU PyTorch converts and scales in one kernel, a separate .to(float32) would write the FP32 matrix twice
+    return w_int * scales
 
 def quantize_model(weights):
     quantized = {}

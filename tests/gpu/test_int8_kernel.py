@@ -52,6 +52,33 @@ class TestInt8Kernel:
         with pytest.raises(RuntimeError):
             self.run("self_attn.qkv_proj", torch.randn(shape, device="cuda"), torch.zeros(bias_len, device="cuda"))
 
+    @pytest.mark.parametrize("batch", [9, 16, 17, 32, 33, 64, 256])
+    @pytest.mark.parametrize("name", PROJECTIONS)
+    def test_gemm_matches_pytorch(self, name, batch):
+        x = self.inputs(name, batch)
+        out = kernels.int8_gemm(*self.weights[f"model.layers.0.{name}.weight"], x)
+        assert relative_error(out, self.reference(name, x)) < 1e-5
+
+    def test_gemm_bias(self):
+        name = "self_attn.qkv_proj"
+        x, bias = self.inputs(name, 40), self.weights[f"model.layers.0.{name}.bias"]
+        out = kernels.int8_gemm(*self.weights[f"model.layers.0.{name}.weight"], x, bias)
+        assert relative_error(out, self.reference(name, x) + bias) < 1e-5
+
+    @pytest.mark.parametrize("shape, bias_len", [((0, 896), 1152), ((20, 900), 1152), ((20, 896), 1151)],
+                             ids=["empty", "width", "bias"])
+    def test_gemm_rejects_bad_shapes(self, shape, bias_len):
+        with pytest.raises(RuntimeError):
+            kernels.int8_gemm(*self.weights["model.layers.0.self_attn.qkv_proj.weight"],
+                              torch.randn(shape, device="cuda"), torch.zeros(bias_len, device="cuda"))
+
+    @pytest.mark.parametrize("length", [9, 40, 64])
+    def test_prompt_matches_expanded_weights(self, int8, chat_ids, monkeypatch, length):
+        ids = chat_ids(Prompts.UNIT_TESTS).repeat(1, 4)[:, :length]
+        with_kernel = int8.logits(ids)
+        monkeypatch.setattr(kernels, "MAX_GEMM_BATCH", kernels.MAX_BATCH)
+        assert relative_error(with_kernel, int8.logits(ids)) < 1e-4
+
     def test_decode_matches_plain_pytorch(self, int8, chat_ids, monkeypatch):
         ids = chat_ids(Prompts.SUNSET)
         with_kernels = int8.reply(ids, 200)

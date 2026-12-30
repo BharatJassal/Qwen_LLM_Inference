@@ -12,7 +12,7 @@ On a GTX 1080 Ti it decodes **285 tok/s with INT8 weights, 1.4x llama.cpp and 4x
 
 - Llama-style architecture by hand: RoPE, grouped-query attention, SwiGLU, RMSNorm, KV cache, greedy and top-p sampling
 - Per-row INT8 quantization: 4x smaller model, under 1% perplexity cost
-- CUDA kernels: an INT8 matrix-vector kernel (batch 1 to 8), attention, RMSNorm + residual add, RoPE and SiLU
+- CUDA kernels: an INT8 matrix-vector kernel (batch 1 to 8), an INT8 matrix kernel for short prompts, attention, RMSNorm + residual add, RoPE and SiLU
 - CUDA graphs: each token is one graph replay instead of hundreds of kernel launches
 - Speculative decoding: guesses up to 7 tokens from earlier text and checks them in one step
 - Profiling with nvprof and a bandwidth model
@@ -62,7 +62,7 @@ flowchart TB
 
 ## How it got fast
 
-GTX 1080 Ti (484 GB/s), Windows 11, PyTorch cu126, CUDA 12.6. 300 generated tokens, one request. Rows are from different sessions and can differ from the chart by a few percent. Raw runs in [`benchmark/RESULTS.md`](benchmark/RESULTS.md). Every speed here was measured before the attention kernel, speculative decoding, chunked prefill and the prefix cache, which have no GPU numbers yet.
+GTX 1080 Ti (484 GB/s), Windows 11, PyTorch cu126, CUDA 12.6. 300 generated tokens, one request. Rows are from different sessions and can differ from the chart by a few percent. Raw runs in [`benchmark/RESULTS.md`](benchmark/RESULTS.md). Every speed here was measured before the attention kernel, the INT8 prompt kernel, speculative decoding, chunked prefill and the prefix cache, which have no GPU numbers yet.
 
 | Step | tok/s |
 |---|---|
@@ -96,7 +96,7 @@ Each weight row gets one FP32 scale, `scale = max|row| / 127`, and stores `round
 
 - Perplexity is measured on *Pride and Prejudice* (Project Gutenberg 1342) from Chapter 1. `benchmark_quantized` reads the file's first 300 tokens, which are the Gutenberg license header, so it reports a lower 7.1541 FP32 / 7.1538 INT8. On a GPU it also runs the text one token at a time through the INT8 kernel and matches to 4 decimals.
 - **The embedding table** (151936 x 896, ~519 MB in FP32) is over a quarter of the model. Qwen ties it to the output layer, so one INT8 copy serves both: a lookup scales the token's INT8 row, and the output layer runs through the INT8 kernel. Quantizing it took the model from 2.19x to 3.98x smaller. Its rounding error counts twice, but perplexity moved under 0.1 points (it was +0.71 / +0.73 / +0.43% with an FP32 embedding).
-- On CPU, and for prompt processing on GPU, weights are dequantized to FP32 right before `torch.matmul`. GPU decode uses the kernel below.
+- On CPU, weights are dequantized to FP32 right before `torch.matmul`. On GPU, decode and prompt passes of up to 64 tokens use the kernels below, longer passes still dequantize.
 
 ### 3. INT8 GEMV kernel
 
@@ -125,6 +125,12 @@ q/o gains least because ~6 µs is close to the ~5 µs cost of launching an empty
 | qkv | 8 | 20.53 | 74.49 | 24.97 |
 
 The lead over FP32 shrinks at batch 8, where the kernel does 8x the math per weight byte. At batch 8 it is ~4x faster than dequantizing, which batched INT8 used before.
+
+**Prompt kernel** (no GPU numbers yet). Prompts process many tokens at once, and above 8 rows every call used to expand the whole INT8 matrix to FP32 first. In the table above that costs 0.57 ms per layer over cuBLAS at batch 8 for gate_up, down and qkv, about 14 ms per pass over 24 layers however short the prompt is. Keeping an FP32 copy of these matrices would avoid it but takes about 1.4 GB, 3x the INT8 model.
+
+- **9 to 64 rows:** [`int8_gemm.cu`](cuda/int8_gemm.cu) expands 32 x 32 pieces of the weights into on-chip shared memory, uses each for up to 32 inputs and overwrites it. FP32 weights never reach GPU memory.
+- **Above 64 rows:** cuBLAS does the math and the expansion is shared by more tokens. It now converts and scales in one kernel instead of two, which skips one FP32 write and one read of the matrix and needs one temporary FP32 matrix instead of two.
+- The limit of 64 is an estimate. [`bench_int8_prompt`](benchmark/bench_int8_prompt.py) measures where the two cross on a GPU.
 
 ### 4. CUDA graphs
 
@@ -319,7 +325,7 @@ out = greedy_graph(ids.to("cuda"), weights, cfg, max_new_tokens=50)
 print(tok.decode(out[0]))
 ```
 
-**CUDA kernels** (`cuda/bindings.cpp`, `int8_gemv_ext.cu`, `fused_ops.cu`, `attention.cu`) compile on first use and need the CUDA Toolkit 12.6, a C++ compiler and `ninja`. If the build fails, they fall back to PyTorch with a warning: INT8 dequantizes, fused ops use PyTorch, and the app serves FP32. On Windows, run from a VS developer shell:
+**CUDA kernels** (`cuda/bindings.cpp`, `int8_gemv_ext.cu`, `int8_gemm.cu`, `fused_ops.cu`, `attention.cu`) compile on first use and need the CUDA Toolkit 12.6, a C++ compiler and `ninja`. If the build fails, they fall back to PyTorch with a warning: INT8 dequantizes, fused ops use PyTorch, and the app serves FP32. On Windows, run from a VS developer shell:
 
 ```powershell
 & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\2022\BuildTools\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
@@ -343,6 +349,7 @@ Run any of these with `python -m <name>`:
 | `benchmark.bench_quality` | what 8 bit costs here vs llama.cpp Q8_0, both scored on WikiText 2. Runs on a CPU, needs `brew install llama.cpp` and `requirements-dev.txt` |
 | `benchmark.bench_int8_speed` | FP32 and INT8 decode, with and without CUDA graphs |
 | `benchmark.bench_int8_batch` | kernel at batch 1 to 8 vs dequantize and cuBLAS |
+| `benchmark.bench_int8_prompt` | INT8 prompt kernel vs expanding the weights, per projection and per prompt length, with peak memory |
 | `benchmark.bench_attention` | attention kernel on and off, per layer and end to end, draws `attention.svg` |
 | `benchmark.bench_speculative` | speculative decoding on and off, per kind of prompt, draws `speculative.svg` |
 | `benchmark.bench_batching` | batched vs one at a time throughput |

@@ -7,7 +7,7 @@ const int THREADS = 256;
 const int ROWS_PER_BLOCK = 8;
 const int MAX_BATCH = 8;
 
-// one warp per row, the row is read once for all B inputs
+// one warp per row, read once for all B inputs
 template <int B>
 __global__ void int8_gemv(const int8_t* __restrict__ W,
                           const float* __restrict__ scale,

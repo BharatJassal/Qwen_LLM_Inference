@@ -16,7 +16,6 @@ def dequantize_weight(w_int, scales):
 def quantize_model(weights):
     quantized = {}
     for key, value in weights.items():
-        # embed_tokens is tied to the output layer, this copy serves both.
         if key.endswith("_proj.weight") or key == "model.embed_tokens.weight":
             quantized[key] = quantize_weight(value)
         else:
@@ -30,11 +29,6 @@ def get_weight(weights, key):
     return value
 
 def memory(weights):
-    '''
-    Total bytes of a weights dict.
-    input: (int8_tensor, fp32_scales) tuple.
-    returns: (total_bytes, quantized_bytes, unquantized_bytes)
-    '''
     quantized_bytes = 0
     unquantized_bytes = 0
     for key, value in weights.items():

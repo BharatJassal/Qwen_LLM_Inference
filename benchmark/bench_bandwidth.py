@@ -9,7 +9,7 @@ from src.layers import rope_tables
 from src.quantize import quantize_model, memory
 from benchmark.analyze_trace import category
 
-SPEC_GBS = 484  # GTX 1080 Ti spec sheet
+SPEC_GBS = 484
 MAX_LEN = 512
 STEPS = 200
 GB = 1e9

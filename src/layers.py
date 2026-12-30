@@ -36,7 +36,6 @@ def rmsnorm(x, weight, eps):
     return normalized * weight
 
 def add_rmsnorm(x, residual, weight, eps):
-    """Returns x + residual and its RMSNorm, one kernel on the GPU instead of eight."""
     if use_kernels(x):
         return kernels.add_rmsnorm(x, residual, weight, eps)
     x = x + residual
@@ -62,7 +61,6 @@ def apply_rope(x, cos, sin):
     return (x * cos) + (rotate_half(x) * sin)
 
 def rope_(qkv, cos_table, sin_table, pos, heads, head_dim):
-    """Rotates the first `heads` heads of every token in place, which are q and k in a merged qkv."""
     if use_kernels(qkv):
         return kernels.rope_(qkv, cos_table, sin_table, pos, heads, head_dim)
     x = qkv.view(-1, qkv.shape[-1])[:, :heads * head_dim].view(-1, heads, head_dim)

@@ -10,7 +10,6 @@ from src.config import ModelConfig
 from src.generate import greedy_graph
 from src.quantize import quantize_model
 
-# same prompt and length as bench_int8_speed, one request, greedy
 MODEL_DIR = "model"
 NEW_TOKENS = 300
 RUNS = 3
@@ -18,7 +17,7 @@ ENGINE, OTHER = "#2a78d6", "#8a8983"
 
 
 def timed(fn):
-    fn(5)  # warm-up
+    fn(5)
     rates = []
     for _ in range(RUNS):
         torch.cuda.synchronize()
@@ -49,7 +48,6 @@ def chart(results, out):
         w = rate * scale
         color = ENGINE if name.startswith("this engine") else OTHER
         parts.append(f'<text x="{x0 - 10}" y="{y + 19}" text-anchor="end" fill="#0b0b0b">{name}</text>')
-        # rounded data end, square end on the baseline
         parts.append(f'<path d="M{x0},{y + 4} h{w - 4:.1f} a4,4 0 0 1 4,4 v12 a4,4 0 0 1 -4,4 h{4 - w:.1f} z" fill="{color}"/>')
         parts.append(f'<text x="{x0 + w + 8:.1f}" y="{y + 19}" fill="#0b0b0b" font-weight="bold">{rate:.0f}</text>')
     parts.append(f'<line x1="{x0}" y1="{top}" x2="{x0}" y2="{top + row * len(rows) - 10}" stroke="#52514e"/>')
@@ -84,7 +82,7 @@ def main():
     for name, w in [("this engine, FP32", fp32), ("this engine, INT8", quantize_model(fp32))]:
         results[name] = timed(lambda n: greedy_graph(ids, w, cfg, max_new_tokens=n).shape[1] - ids.shape[1])
 
-    # optional: python -m benchmark.bench_baselines path/to/llama-bench.exe path/to/model-q8_0.gguf
+    # optional arguments: path to llama bench, path to the gguf
     if len(sys.argv) == 3:
         results["llama.cpp, Q8_0"] = llama_cpp(*sys.argv[1:])
 

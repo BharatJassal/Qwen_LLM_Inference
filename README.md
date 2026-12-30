@@ -286,7 +286,7 @@ pip install -r requirements.txt
 python download_model.py
 
 uvicorn src.app:app --port 8000    # chat UI at http://localhost:8000/ui
-# or: docker build -t qwen-inference . && docker run -p 8000:8000 qwen-inference
+# or: docker build -t qwen-inference . && docker run --gpus all -p 8000:8000 -v "${PWD}/model:/app/model" qwen-inference
 ```
 
 ```python
@@ -298,7 +298,7 @@ from src.generate import greedy_cached, greedy_graph
 
 tok = AutoTokenizer.from_pretrained("model")
 cfg = ModelConfig.from_json("model/config.json")
-text = tok.apply_chat_template([{"role": "user", "content": "Write a story about the ocean."}],
+text = tok.apply_chat_template([{"role": "user", "content": "How does a KV cache speed up decoding?"}],
                                tokenize=False, add_generation_prompt=True)
 ids = tok(text, return_tensors="pt").input_ids
 
@@ -317,19 +317,15 @@ print(tok.decode(out[0]))
 .venv\Scripts\Activate.ps1
 ```
 
-Run any of these with `python -m <name>`:
+Run the tests with `pip install -r requirements-dev.txt` and `python -m pytest`. Anything the machine can't run is skipped:
 
-| Test | Checks |
+| Tests | Checks |
 |---|---|
-| `tests.test_HF` | RMSNorm, attention, MLP and logits vs Hugging Face |
-| `tests.test_generate` | naive greedy generation end to end, prints the output |
-| `tests.test_gate2` | cached and uncached decoding give identical tokens |
-| `tests.test_sample` | sampling at temperature 0 equals greedy |
-| `tests.test_int8_kernel` | INT8 kernel vs dequantize + matmul on every shape, batch 1 to 8, with bias; a batched row matches the same row alone bit for bit; all custom kernels decode the same tokens as plain PyTorch |
-| `tests.test_fused_ops` | RMSNorm, RoPE, SiLU kernels vs PyTorch; bad shapes rejected |
-| `tests.test_ext_fallback` | fakes a failed build, INT8 layers and fused ops still work |
-| `tests.test_graph` | graph decoding (greedy and seeded sampling, FP32 and INT8) matches the cached path |
-| `tests.test_batching` | 6 requests on 4 slots match `greedy_cached`; over-long requests rejected; cancelled requests free their slots |
+| `tests/unit` | each part on a tiny random model, no weights or GPU needed |
+| `tests/integration` | the real weights vs Hugging Face, cached vs uncached decoding, INT8 output, the app |
+| `tests/gpu` | the CUDA kernels, graph decoding and continuous batching vs plain PyTorch |
+
+Run any of these with `python -m <name>`:
 
 | Benchmark | Measures |
 |---|---|

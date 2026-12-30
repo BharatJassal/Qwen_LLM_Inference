@@ -86,10 +86,9 @@ def greedy_graph(token_ids, weights, config, max_new_tokens):
 
 @torch.no_grad()
 def stream_graph(token_ids, weights, config, max_new_tokens, pick):
-    """Like stream_sample, but each decode step is a single CUDA graph replay. pick chooses the next token."""
     device = token_ids.device
     prompt_len = token_ids.shape[1]
-    max_len = prompt_len + max_new_tokens + 1  # +1 for the warm-up step
+    max_len = prompt_len + max_new_tokens + 1
 
     logits, cache = forward(token_ids, weights, config)
     shape = (config.num_hidden_layers, 1, config.num_key_value_heads, max_len, config.head_dim)
@@ -109,7 +108,7 @@ def stream_graph(token_ids, weights, config, max_new_tokens, pick):
         pos.add_(1)
         return out[0, -1, :]
 
-    # torch.cuda.graph needs a warm-up run on a side stream first
+    # graph capture needs a warmup run on a side stream first
     side = torch.cuda.Stream()
     side.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(side):

@@ -17,7 +17,7 @@ import threading
 from fastapi.middleware.cors import CORSMiddleware
 
 MODEL_DIR = "model"
-MAX_LEN = 2048  # prompt plus reply, the size of a batch engine slot
+MAX_LEN = 2048
 device = "cuda" if torch.cuda.is_available() else "cpu"
 tok = AutoTokenizer.from_pretrained(MODEL_DIR)
 weights = load_weights(f"{MODEL_DIR}/model.safetensors", device)
@@ -40,7 +40,7 @@ app.add_middleware(
 class GenerateRequest(BaseModel):
     prompt: str = Field(min_length=1)
     max_tokens: int = Field(50, ge=1, le=MAX_LEN)
-    temperature: float = Field(0.7, ge=0.0, le=2.0)  # 0 is greedy
+    temperature: float = Field(0.7, ge=0.0, le=2.0)
     top_p: float = Field(0.9, gt=0.0, le=1.0)
 
 @app.get("/")
@@ -76,5 +76,4 @@ def generate_stream(req: GenerateRequest):
     return StreamingResponse(stream_text(tok, token_ids(req)), media_type="text/plain; charset=utf-8")
 
 
-# the chat UI, at /ui
 app.mount("/ui", StaticFiles(directory=os.path.join(os.path.dirname(__file__), "..", "frontend"), html=True))

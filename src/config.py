@@ -1,11 +1,6 @@
 from dataclasses import dataclass
 import json
 import os
-'''
-This script builds a dataclass ModelConfig to store the model configuration for Qwen-2.5B-Instruct.
-- It reads from a JSON file and initializes the ModelConfig dataclass with the relevant parameters.
-
-'''
 @dataclass
 class ModelConfig:
     vocab_size: int
@@ -24,8 +19,7 @@ class ModelConfig:
     def from_json(cls, json_file: str):
         with open(json_file, "r") as f:
             config = json.load(f)
-        # the instruct model ends a reply with <|im_end|> (config.json) or <|endoftext|>,
-        # which only generation_config.json lists
+        # <|endoftext|> is only listed in generation_config.json
         eos = as_list(config["eos_token_id"])
         gen_file = os.path.join(os.path.dirname(json_file), "generation_config.json")
         if os.path.exists(gen_file):

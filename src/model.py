@@ -28,7 +28,6 @@ def next_norm(i, config):
 
 
 def decode_step(tok, pos, weights, config, k_cache, v_cache, cos_table, sin_table, positions):
-    """Decode one token for each of S sequences using a fixed size KV cache, so it can run inside a CUDA graph."""
     S = tok.shape[0]
     H, KV, D = config.num_attention_heads, config.num_key_value_heads, config.head_dim
     eps = config.rms_norm_eps
@@ -42,7 +41,6 @@ def decode_step(tok, pos, weights, config, k_cache, v_cache, cos_table, sin_tabl
         qkv = linear(h, weights, p + "self_attn.qkv_proj.weight", weights[p + "self_attn.qkv_proj.bias"])
         rope_(qkv, cos_table, sin_table, pos, H + KV, D)
         q, k, v = qkv.split([H * D, KV * D, KV * D], dim=-1)
-        # group query heads by their KV head
         q, k, v = q.reshape(S, KV, H // KV, D), k.reshape(S, KV, D), v.reshape(S, KV, D)
         k_cache[i][rows, :, pos] = k
         v_cache[i][rows, :, pos] = v

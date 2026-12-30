@@ -5,7 +5,6 @@ const status = document.getElementById("status");
 // same origin when the server hosts this page at /ui, localhost when it is opened as a file
 const API = location.protocol.startsWith("http") ? "" : "http://localhost:8000";
 
-// live-update the slider value labels
 const temp = document.getElementById("temperature");
 const topP = document.getElementById("topP");
 temp.addEventListener("input", () => document.getElementById("tempValue").textContent = temp.value);
@@ -16,7 +15,6 @@ btn.addEventListener("click", send);
 async function errorMessage(resp) {
   try {
     const { detail } = await resp.json();
-    // validation errors come as a list, one entry per bad field
     if (Array.isArray(detail)) return detail.map(d => `${d.loc.at(-1)}: ${d.msg}`).join("; ");
     return detail || resp.statusText;
   } catch {

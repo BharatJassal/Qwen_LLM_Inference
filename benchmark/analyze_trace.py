@@ -3,7 +3,7 @@ import statistics
 import sys
 from src.config import ModelConfig
 
-OUTPUT_LAYER_BLOCKS = "18992"  # 151936 vocab rows / 8 rows per block, last kernel of every decode step
+OUTPUT_LAYER_BLOCKS = "18992"  # 151936 vocab rows / 8 rows per block
 COLORS = {"weight matmuls": "#4e79a7", "attention (QK, softmax, AV)": "#f28e2b",
           "small ops (norm, RoPE, add...)": "#59a14f"}
 
@@ -36,7 +36,6 @@ def step_stats(step):
 
 
 def projection_table(all_steps):
-    # per layer the kernel runs qkv, o, gate_up, down, then once for the output layer
     shapes = [("qkv", 1152, 896), ("o", 896, 896), ("gate_up", 9728, 896), ("down", 896, 4864)]
     times = {}
     for step in all_steps:
@@ -53,8 +52,6 @@ def projection_table(all_steps):
 
 
 def layer(step, i):
-    # kernels from after layer i-1's down projection to layer i's down projection.
-    # 7 matmuls per layer before q/k/v and gate/up were merged, 4 after
     idx = [j for j, k in enumerate(step) if "int8_gemv" in k[2]]
     per_layer = (len(idx) - 1) // ModelConfig.from_json("model/config.json").num_hidden_layers
     return step[idx[per_layer * i - 1] + 1 if i else 0:idx[per_layer * i + per_layer - 1] + 1]
@@ -86,7 +83,7 @@ def panel(parts, title, rows, y, x0=150, width=1000):
 def chart(traces, out, table_for=None):
     steps_rows, layer_rows = [], []
     for path, label in traces:
-        all_steps = steps(read_trace(path))[1:]  # first step still warms up
+        all_steps = steps(read_trace(path))[1:]
         stats = [step_stats(s) for s in all_steps]
         wall = statistics.median(s[0] for s in stats)
         busy = statistics.median(s[1] for s in stats)
@@ -121,7 +118,6 @@ def main():
     graph = "benchmark/trace_graph.csv"
     chart([("benchmark/trace_cached.csv", "without CUDA graph"), (graph, "with CUDA graph")],
           "benchmark/timeline.svg", table_for=graph)
-    # optional: a graph trace of an older version to compare against
     if len(sys.argv) > 1:
         chart([(sys.argv[1], "before fusion"), (graph, "after fusion")], "benchmark/fusion.svg")
 

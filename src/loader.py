@@ -11,7 +11,6 @@ def load_weights(path, device="cpu"):
 
 
 def merge_projections(weights):
-    # one larger matmul fills the GPU better than three (q, k, v) or two (gate, up) small ones
     i = 0
     while f"model.layers.{i}.self_attn.q_proj.weight" in weights:
         p = f"model.layers.{i}."

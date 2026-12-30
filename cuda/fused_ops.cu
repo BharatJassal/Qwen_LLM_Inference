@@ -10,7 +10,6 @@ static void check_gpu_float(const torch::Tensor& t, const char* name) {
                 name, " must be a contiguous float32 GPU tensor");
 }
 
-// one block per row. With a residual, also writes the sum so the next layer can use it
 template <bool ADD>
 __global__ void rmsnorm_kernel(const float* __restrict__ x, const float* __restrict__ residual,
                                const float* __restrict__ weight, float* __restrict__ sum_out,
@@ -70,8 +69,7 @@ std::vector<torch::Tensor> rmsnorm_forward(torch::Tensor x, torch::Tensor weight
     return {out};
 }
 
-// rotates the first `heads` heads of each token in place, matching x * cos + rotate_half(x) * sin.
-// _rn intrinsics stop the compiler from fusing into FMAs so results match PyTorch exactly
+// _rn intrinsics block FMA fusion so results match PyTorch exactly
 __global__ void rope_kernel(float* __restrict__ x, const float* __restrict__ cos_table,
                             const float* __restrict__ sin_table, const int64_t* __restrict__ pos,
                             int tokens, int heads, int row_stride, int head_dim) {
@@ -108,7 +106,6 @@ void rope_forward(torch::Tensor x, torch::Tensor cos_table, torch::Tensor sin_ta
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// gate_up holds gate in the first half of each row and up in the second
 __global__ void silu_mul_kernel(const float* __restrict__ gate_up, float* __restrict__ out, int rows, int n) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= rows * n) return;

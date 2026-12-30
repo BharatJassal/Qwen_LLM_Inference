@@ -18,7 +18,6 @@ class Request:
 
 
 class BatchEngine:
-    """Continuous batching: a background thread decodes every active request together in one CUDA graph step."""
 
     def __init__(self, weights, config, slots=8, max_len=2048):
         self.weights = weights
@@ -32,7 +31,7 @@ class BatchEngine:
         self.v_cache = torch.zeros(shape, device="cuda")
         self.tok = torch.zeros(slots, 1, dtype=torch.long, device="cuda")
         self.pos = torch.zeros(slots, dtype=torch.long, device="cuda")
-        # keep these alive, the graphs read them by address
+        # the graphs read these by address, so they must stay alive
         self.cos, self.sin = (t.to("cuda") for t in rope_tables(max_len, config.head_dim, config.rope_theta))
         self.positions = torch.arange(max_len, device="cuda")
 
@@ -43,7 +42,6 @@ class BatchEngine:
             self.pos[:b].add_(1).clamp_(max=max_len - 1)
             return logits[:, -1, :]
 
-        # a graph per batch size so a single request doesn't pay for all 8 slots
         self.sizes = sorted({min(2 ** i, slots) for i in range(slots.bit_length() + 1)})
         self.graphs = {}
         with torch.no_grad():

@@ -1,17 +1,3 @@
-// $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -version "[17.0,18.0)" -property installationPath
-// & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
-// Fused INT8 GEMV: y[i] = scale[i] * sum_j W[i][j] * x[j]
-//
-// W is int8 (rows x cols, row-major), scale is one float per row (from
-// src/quantize.py), x and y are float. This file is a standalone test harness:
-// it checks the kernel against a CPU reference and measures achieved memory
-// bandwidth on the three projection shapes used by Qwen2.5-0.5B.
-//
-// Build (in a terminal with the VS 2022 compiler loaded):
-//   nvcc -O3 -arch=sm_61 -o int8_gemv.exe int8_gemv.cu
-// Run:
-//   .\int8_gemv.exe
-
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
@@ -31,7 +17,7 @@
         }                                                                      \
     } while (0)
 
-const float PEAK_GBPS = 484.0f;  // Tailored to personal Nvidia GTX 1080 Ti memory bandwidth
+const float PEAK_GBPS = 484.0f;
 const int THREADS = 256;         
 const int ROWS_PER_BLOCK = 8;    
 const int ITERS = 200;           
@@ -64,15 +50,13 @@ __global__ void int8_gemv(const int8_t* __restrict__ W,
 
 }
 
-// Timing it with the same launch shape gives the floor, the cost
-// of launching and scheduling the blocks, before any memory is read.
 __global__ void empty_kernel() {}
 
-// Time per launch in microseconds: TRIALS batches of ITERS back to back launches, reporting the median batch so one noisy batch can't skew it.
+// median time per launch in microseconds
 const int TRIALS = 9;
 template <typename Launch>
 double time_us(Launch launch) {
-    for (int it = 0; it < 50; it++) launch();  // let GPU clocks ramp
+    for (int it = 0; it < 50; it++) launch();
     CHECK(cudaDeviceSynchronize());
     cudaEvent_t start, stop;
     CHECK(cudaEventCreate(&start));
@@ -111,7 +95,6 @@ void gemv_cpu(const std::vector<int8_t>& W, const std::vector<float>& scale,
 }
 
 bool run_shape(cublasHandle_t handle, const char* name, int rows, int cols) {
-    // test data
     std::vector<int8_t> hW((size_t)rows * cols);
     std::vector<float> hScale(rows), hX(cols), hY(rows);
     std::vector<double> hRef(rows), hMag(rows);
@@ -132,7 +115,6 @@ bool run_shape(cublasHandle_t handle, const char* name, int rows, int cols) {
 
     int blocks = (rows + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK;
 
-    // Correctness: one launch, compare against the CPU.
     int8_gemv<<<blocks, THREADS>>>(dW, dScale, dX, dY, rows, cols);
     CHECK(cudaGetLastError());
     CHECK(cudaDeviceSynchronize());
@@ -146,13 +128,11 @@ bool run_shape(cublasHandle_t handle, const char* name, int rows, int cols) {
     }
     bool pass = max_err < 1e-4;
 
-    // Timing.
     double us = time_us([&] { int8_gemv<<<blocks, THREADS>>>(dW, dScale, dX, dY, rows, cols); });
     double floor_us = time_us([&] { empty_kernel<<<blocks, THREADS>>>(); });
 
-    // Bytes that the kernel moves at a minimum, weights + scales + x + y.
     double bytes = (double)rows * cols + rows * 4.0 + cols * 4.0 + rows * 4.0;
-    double ideal_us = bytes / (PEAK_GBPS * 1e9) * 1e6;  // time at peak bandwidth
+    double ideal_us = bytes / (PEAK_GBPS * 1e9) * 1e6;
     double gbps = bytes / (us * 1e-6) / 1e9;
 
     printf("%-8s %4d x %-4d  %s  err %.1e  kernel %6.2f us  floor %5.2f us  ideal %5.2f us"

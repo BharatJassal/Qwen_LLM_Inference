@@ -17,7 +17,7 @@ ids = tok(text, return_tensors="pt").input_ids.to(device)
 
 for name, w in [("fp32", fp32), ("int8", int8)]:
     for decode in (greedy_cached, greedy_graph):
-        decode(ids, w, cfg, max_new_tokens=5)  # warm-up
+        decode(ids, w, cfg, max_new_tokens=5)
         torch.cuda.synchronize()
         start = time.time()
         out = decode(ids, w, cfg, max_new_tokens=300)

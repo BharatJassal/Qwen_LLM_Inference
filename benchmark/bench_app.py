@@ -9,7 +9,6 @@ CONCURRENCY_LEVELS = [1, 4, 8]
 
 
 async def one_request(client):
-    """Send one request, return its latency in seconds."""
     start = time.time()
     resp = await client.post(URL, json=PAYLOAD, timeout=120.0)
     elapsed = time.time() - start
@@ -18,7 +17,6 @@ async def one_request(client):
 
 
 async def run_level(n):
-    """Fire n requests simultaneously, return list of latencies."""
     async with httpx.AsyncClient() as client:
         tasks = []
         for _ in range(n):

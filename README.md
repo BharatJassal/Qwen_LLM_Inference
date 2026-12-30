@@ -347,6 +347,7 @@ Run any of these with `python -m <name>`:
 | `benchmark.bench_quality` | what 8 bit costs here vs llama.cpp Q8_0, both scored on WikiText 2. Runs on a CPU, needs `brew install llama.cpp` and `requirements-dev.txt` |
 | `benchmark.bench_int8_speed` | FP32 and INT8 decode, with and without CUDA graphs |
 | `benchmark.bench_int8_batch` | kernel at batch 1 to 8 vs dequantize and cuBLAS |
+| `benchmark.bench_speculative` | speculative decoding on and off, per kind of prompt, draws `speculative.svg` |
 | `benchmark.bench_batching` | batched vs one at a time throughput |
 | `benchmark.bench_app` | server load test, 200 requests per level, p50 / p95 / p99 to first token and full reply |
 | `benchmark.bench_bandwidth` | achieved bandwidth per step and time per kernel group |

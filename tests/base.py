@@ -2,6 +2,7 @@ import dataclasses
 import torch
 from src.generate import greedy, greedy_cached, greedy_graph, stream_sample
 from src.model import forward
+from src.speculative import SpeculativeDecoder
 
 
 class Prompts:
@@ -39,6 +40,9 @@ class Model:
 
     def stream(self, ids, n, temperature=0.0, top_p=1.0):
         return list(stream_sample(ids, self.weights, self.cfg, n, temperature, top_p))
+
+    def speculative(self, *args, **kwargs):
+        return SpeculativeDecoder(self.weights, self.cfg, *args, **kwargs)
 
     def reply(self, ids, n):
         return self.cached(ids, n)[0, ids.shape[1]:].tolist()

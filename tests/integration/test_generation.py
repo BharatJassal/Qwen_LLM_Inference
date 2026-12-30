@@ -15,6 +15,13 @@ class TestGeneration:
         ids = chat_ids(Prompts.SUNSET)
         assert fp32.stream(ids, 30) == fp32.reply(ids, 30)
 
+    def test_speculative_decoding_gives_the_same_tokens(self, model, chat_ids):
+        ids = chat_ids(f"Repeat this text word for word: {' '.join(Prompts.ALL)}")
+        decoder = model.speculative()
+        tokens = list(decoder.stream(ids, 60))
+        assert tokens == model.reply(ids, 60)
+        assert decoder.steps < len(tokens)
+
     def test_eos_ids_come_from_both_config_files(self, fp32):
         assert fp32.cfg.eos_token_ids == (151645, 151643)
 

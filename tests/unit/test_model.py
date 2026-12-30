@@ -50,6 +50,17 @@ class TestDecodeStep:
             alone = tiny.logits(torch.cat([p, new[slot:slot + 1]], dim=1))
             assert max_error(got[slot, 0], alone[0, -1]) < 1e-4
 
+    def test_several_tokens_per_slot_match_the_full_pass(self, tiny):
+        prompts = [torch.tensor([[1, 2, 3, 4, 5]]), torch.tensor([[9, 10]])]
+        new = torch.tensor([[7, 6, 11], [8, 12, 13]])
+        pos = torch.tensor([5, 6, 7, 2, 3, 4])
+        cos, sin = rope_tables(self.MAX_LEN, tiny.cfg.head_dim, tiny.cfg.rope_theta)
+        got = decode_step(new.view(6, 1), pos, tiny.weights, tiny.cfg, *self.filled_cache(tiny, prompts),
+                          cos, sin, torch.arange(self.MAX_LEN)).view(2, 3, -1)
+        for slot, p in enumerate(prompts):
+            alone = tiny.logits(torch.cat([p, new[slot:slot + 1]], dim=1))
+            assert max_error(got[slot], alone[0, -3:]) < 1e-4
+
 
 class TestGeneration:
     def test_kv_cache_does_not_change_the_output(self, tiny, prompt):

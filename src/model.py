@@ -28,11 +28,13 @@ def next_norm(i, config):
 
 
 def decode_step(tok, pos, weights, config, k_cache, v_cache, cos_table, sin_table, positions):
-    S = tok.shape[0]
+    # each cache slot takes W tokens in a row: 1 when decoding normally, more when checking guesses
+    S, slots = tok.shape[0], k_cache.shape[1]
+    W = S // slots
     H, KV, D = config.num_attention_heads, config.num_key_value_heads, config.head_dim
     eps = config.rms_norm_eps
-    rows = torch.arange(S, device=tok.device)
-    future = (positions[None, :] > pos[:, None])[:, None, None, :]
+    rows = torch.arange(slots, device=tok.device)[:, None].expand(slots, W).reshape(S)
+    future = (positions[None, :] > pos[:, None]).view(slots, 1, W, 1, -1)
 
     x = embedding(tok, weights["model.embed_tokens.weight"])
     h = rmsnorm(x, weights["model.layers.0.input_layernorm.weight"], eps)
@@ -41,12 +43,14 @@ def decode_step(tok, pos, weights, config, k_cache, v_cache, cos_table, sin_tabl
         qkv = linear(h, weights, p + "self_attn.qkv_proj.weight", weights[p + "self_attn.qkv_proj.bias"])
         rope_(qkv, cos_table, sin_table, pos, H + KV, D)
         q, k, v = qkv.split([H * D, KV * D, KV * D], dim=-1)
-        q, k, v = q.reshape(S, KV, H // KV, D), k.reshape(S, KV, D), v.reshape(S, KV, D)
+        q = q.reshape(slots, W, KV, H // KV, D).transpose(1, 2).reshape(slots, KV, W * H // KV, D)
+        k, v = k.reshape(S, KV, D), v.reshape(S, KV, D)
         k_cache[i][rows, :, pos] = k
         v_cache[i][rows, :, pos] = v
 
-        scores = (q @ k_cache[i].transpose(-2, -1) / (D ** 0.5)).masked_fill(future, float("-inf"))
-        attn = (F.softmax(scores, dim=-1) @ v_cache[i]).reshape(S, 1, H * D)
+        scores = (q @ k_cache[i].transpose(-2, -1) / (D ** 0.5)).view(slots, KV, W, H // KV, -1)
+        probs = F.softmax(scores.masked_fill(future, float("-inf")), dim=-1).view(slots, KV, W * H // KV, -1)
+        attn = (probs @ v_cache[i]).view(slots, KV, W, H // KV, D).transpose(1, 2).reshape(S, 1, H * D)
         x, h = add_rmsnorm(x, linear(attn, weights, p + "self_attn.o_proj.weight"),
                            weights[p + "post_attention_layernorm.weight"], eps)
         x, h = add_rmsnorm(x, mlp(h, weights, i), weights[next_norm(i, config)], eps)

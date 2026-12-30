@@ -65,6 +65,12 @@ def token_ids(req):
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
+def text_pieces(stream):
+    try:
+        yield from stream_text(tok, stream)
+    finally:
+        stream.close()
+
 @app.post("/generate")
 async def generate(req: GenerateRequest):
     stream = token_ids(req)
@@ -73,7 +79,7 @@ async def generate(req: GenerateRequest):
 
 @app.post("/generate/stream")
 def generate_stream(req: GenerateRequest):
-    return StreamingResponse(stream_text(tok, token_ids(req)), media_type="text/plain; charset=utf-8")
+    return StreamingResponse(text_pieces(token_ids(req)), media_type="text/plain; charset=utf-8")
 
 
 app.mount("/ui", StaticFiles(directory=os.path.join(os.path.dirname(__file__), "..", "frontend"), html=True))

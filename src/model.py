@@ -4,7 +4,7 @@ from src.layers import embedding, rmsnorm, add_rmsnorm, attention, mlp, linear, 
 from src.config import ModelConfig
 
 
-def forward(token_ids, weights, config, cache=None):
+def forward(token_ids, weights, config, cache=None, last_only=False):
     if cache is None:
         cache = [None] * config.num_hidden_layers
 
@@ -17,6 +17,8 @@ def forward(token_ids, weights, config, cache=None):
         x, h = add_rmsnorm(x, attn_out, weights[f"model.layers.{i}.post_attention_layernorm.weight"], eps)
         x, h = add_rmsnorm(x, mlp(h, weights, i), weights[next_norm(i, config)], eps)
 
+    if last_only:
+        h = h[:, -1:]
     logits = linear(h, weights, "model.embed_tokens.weight")
     return logits, cache
 

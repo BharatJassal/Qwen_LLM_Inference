@@ -111,8 +111,8 @@ def attention(x, weights, layer_idx, config, layer_cache=None):
     scores = q @ k.transpose(-2, -1) / (head_dim ** 0.5)
     if seq_len > 1:
         mask = torch.triu(
-            torch.full((seq_len, seq_len), float('-inf'), device=x.device),
-            diagonal=1,
+            torch.full((seq_len, past_len + seq_len), float('-inf'), device=x.device),
+            diagonal=past_len + 1,
         )
         scores = scores + mask
 

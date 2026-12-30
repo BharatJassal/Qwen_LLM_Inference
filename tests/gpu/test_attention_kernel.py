@@ -51,6 +51,27 @@ class TestAttentionKernel:
     def test_several_tokens_in_several_slots(self):
         self.check([0, 5, 300], 4, 512)
 
+    @pytest.mark.parametrize("starts, tokens", [([0, 63, 64, 65, 500, 17, 128, 319], 1), ([60, 0, 200], 8)])
+    def test_pages_match_a_cache_in_one_piece(self, starts, tokens):
+        length, page, slots = 512, 64, len(starts)
+        qkv, k, v, pos = self.inputs(starts, tokens, length)
+        order = torch.randperm(slots * length // page, device="cuda")
+        table = order.view(slots, -1)
+        pools = []
+        for cache in (k, v):
+            pool = torch.empty(len(order), self.KV, page, self.D, device="cuda")
+            pool[table] = cache.view(slots, self.KV, -1, page, self.D).transpose(1, 2)
+            pools.append(pool)
+        whole = kernels.attention(qkv, k, v, pos)
+        assert torch.equal(kernels.attention(qkv, *pools, pos, table), whole)
+        for cache, pool in zip((k, v), pools):
+            assert torch.equal(pool[table].transpose(1, 2).flatten(2, 3), cache)
+
+    def test_rejects_pages_of_a_bad_size(self):
+        qkv, k, v, pos = self.inputs([3], 1, 48)
+        with pytest.raises(RuntimeError):
+            kernels.attention(qkv, k, v, pos, torch.zeros(1, 1, dtype=torch.long, device="cuda"))
+
     def test_same_tokens_with_and_without_it(self, model, chat_ids):
         ids = chat_ids(Prompts.UNIT_TESTS)
         outputs = []

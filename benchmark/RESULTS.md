@@ -315,3 +315,29 @@ bench_quality on a MacBook Air: WikiText-2 test set, first 100 windows of 512 to
 
 - The two full precision runs agree to 0.02%, so the scoring matches.
 - Qwen's own FP16 GGUF scored 2% worse than the safetensors on the first 5 windows, so it isn't used here. The speed comparison above did use Qwen's Q8_0 file.
+
+## Paged KV cache (src/paging.py), NOT measured on a GPU yet
+Checked without a GPU: unit tests on a tiny random model, `cuda/attention.cu` compiles with nvcc 12.6 for sm_61, and its kernel source run on a CPU with emulated threads gives bit-identical results for pages and for one contiguous cache. Never run on real hardware.
+
+Correctness, on the GPU PC:
+
+```
+python -m pytest tests/gpu/test_attention_kernel.py tests/gpu/test_batching.py -v
+```
+
+Cost of the page table for up to 8 requests. Same memory and same batch sizes, so any difference is the paging (3 runs each):
+
+```
+git checkout all_features && python -m benchmark.bench_batching
+git checkout claude/project-thread-kx9mgu && python -m benchmark.bench_batching
+```
+
+What more requests at once do under load. Start the server with one of the two settings, then run the load test in another shell. Use `$env:MAX_RUNNING=8` in PowerShell:
+
+```
+MAX_RUNNING=8 uvicorn src.app:app --port 8000
+MAX_RUNNING=32 uvicorn src.app:app --port 8000
+python -m benchmark.bench_app --clients 1 8 16 32
+```
+
+Expect a shorter wait for the first token at 16 and 32 clients and a longer gap between tokens. Total throughput should not grow much past 8 clients while steps stay at 8 rows. `qwen_pauses_total` on `/metrics` shows how often the cache ran out. If it climbs quickly, lower `MAX_RUNNING` or raise `CACHE_TOKENS` (24.6 KB of GPU memory per token).

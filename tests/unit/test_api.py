@@ -13,6 +13,7 @@ import uvicorn
 from fastapi.testclient import TestClient
 from src import config, loader
 from src.batching import EngineStopped, QueueFull, Request
+from src.paging import PAGE
 from tests.base import Prompts
 
 REPLY = "Paris 👋"
@@ -168,12 +169,12 @@ class TestDisconnect:
                     pass
         visitor = threading.Thread(target=visit)
         visitor.start()
-        self.wait(lambda: any(server.slots))
-        req = next(r for r in server.slots if r)
+        self.wait(lambda: server.running)
+        req = server.running[0]
         self.wait(lambda: req.count > 5)
         leave.set()
         visitor.join()
-        self.wait(lambda: not any(server.slots), seconds=1)
+        self.wait(lambda: not server.running, seconds=1)
         assert req.finish_reason == "cancelled"
         assert req.count < 1900
 
@@ -292,10 +293,15 @@ class TestSettings:
         return load
 
     def test_environment_reaches_the_engine(self, load):
-        engine = load(PREFILL_CHUNK="7", PREFIX_CACHE="false", MAX_WAITING="3")
+        engine = load(PREFILL_CHUNK="7", PREFIX_CACHE="false", MAX_WAITING="3", MAX_RUNNING="5", CACHE_TOKENS="4096")
         assert (engine.chunk, engine.reuse, engine.max_waiting) == (7, False, 3)
+        assert (engine.slots, engine.cache.count * PAGE) == (5, 4096)
 
-    @pytest.mark.parametrize("name", ["PREFILL_CHUNK", "MAX_WAITING"])
+    def test_serves_more_requests_from_the_memory_of_8_full_slots(self, load):
+        engine = load()
+        assert (engine.slots, engine.cache.count * PAGE) == (32, 8 * 2048)
+
+    @pytest.mark.parametrize("name", ["PREFILL_CHUNK", "MAX_WAITING", "MAX_RUNNING", "CACHE_TOKENS"])
     def test_zero_is_refused_at_startup(self, load, name):
         with pytest.raises(ValueError):
             load(**{name: "0"})

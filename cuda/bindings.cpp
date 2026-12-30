@@ -8,7 +8,7 @@ void rope_forward(torch::Tensor x, torch::Tensor cos_table, torch::Tensor sin_ta
                   int64_t heads, int64_t head_dim);
 torch::Tensor silu_mul_forward(torch::Tensor gate_up);
 torch::Tensor attention_forward(torch::Tensor qkv, torch::Tensor k_cache, torch::Tensor v_cache, torch::Tensor pos,
-                                int64_t threads);
+                                int64_t threads, c10::optional<torch::Tensor> table);
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("int8_gemv", &int8_gemv_forward, "INT8 GEMV for 1 to 8 input vectors, optional bias",
@@ -17,5 +17,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("x"), py::arg("weight"), py::arg("eps"), py::arg("residual") = py::none());
     m.def("rope_", &rope_forward, "In-place RoPE on the first heads of each token");
     m.def("silu_mul", &silu_mul_forward, "silu(gate) * up from one gate_up tensor");
-    m.def("attention", &attention_forward, "Stores k and v in the cache, then attends over the filled part");
+    m.def("attention", &attention_forward, "Stores k and v in the cache, then attends over the filled part",
+          py::arg("qkv"), py::arg("k_cache"), py::arg("v_cache"), py::arg("pos"), py::arg("threads"),
+          py::arg("table") = py::none());
 }

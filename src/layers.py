@@ -137,19 +137,26 @@ def rows_and_mask(pos, positions, slots):
     future = (positions[None, :] > pos[:, None]).view(slots, 1, W, 1, -1)
     return rows, future
 
-def cached_attention(qkv, k_cache, v_cache, pos, heads, plain=None):
+def cached_attention(qkv, k_cache, v_cache, pos, heads, plain=None, table=None):
     """Attention for new tokens. Every cache slot gets the same number of them, at positions in a row."""
     if plain is None:
-        return kernels.attention(qkv, k_cache, v_cache, pos)
+        return kernels.attention(qkv, k_cache, v_cache, pos, table)
 
     rows, future = plain
     S = len(pos)
-    slots, KV, _, D = k_cache.shape
+    slots, (KV, length, D) = k_cache.shape[0] if table is None else len(table), k_cache.shape[1:]
     W, group = S // slots, heads // KV
     q, k, v = qkv.split([heads * D, KV * D, KV * D], dim=-1)
     q = q.reshape(slots, W, KV, group, D).transpose(1, 2).reshape(slots, KV, W * group, D)
-    k_cache[rows, :, pos] = k.reshape(S, KV, D)
-    v_cache[rows, :, pos] = v.reshape(S, KV, D)
+    if table is None:
+        k_cache[rows, :, pos] = k.reshape(S, KV, D)
+        v_cache[rows, :, pos] = v.reshape(S, KV, D)
+    else:
+        page, offset = table[rows, pos // length], pos % length
+        k_cache[page, :, offset] = k.reshape(S, KV, D)
+        v_cache[page, :, offset] = v.reshape(S, KV, D)
+        # puts each request's pages next to each other
+        k_cache, v_cache = (c[table].transpose(1, 2).flatten(2, 3) for c in (k_cache, v_cache))
 
     scores = (q @ k_cache.transpose(-2, -1) / (D ** 0.5)).view(slots, KV, W, group, -1)
     probs = F.softmax(scores.masked_fill(future, float("-inf")), dim=-1).view(slots, KV, W * group, -1)

@@ -42,5 +42,5 @@ def rope_(x, cos_table, sin_table, pos, heads, head_dim):
 def silu_mul(gate_up):
     return _load().silu_mul(gate_up.contiguous())
 
-def attention(qkv, k_cache, v_cache, pos):
-    return _load().attention(qkv.contiguous(), k_cache, v_cache, pos, ATTENTION_THREADS)
+def attention(qkv, k_cache, v_cache, pos, table=None):
+    return _load().attention(qkv.contiguous(), k_cache, v_cache, pos, ATTENTION_THREADS, table)

@@ -4,10 +4,11 @@ import threading
 import time
 from collections import deque
 import torch
-from src import metrics
+from src import kernels, metrics
 from src.model import forward, decode_step
 from src.layers import rope_tables
 from src.generate import sample
+from src.paging import PAGE, Held, PagedCache, PromptCache, pages_for
 
 
 class QueueFull(Exception):
@@ -44,6 +45,8 @@ class Request:
         self.last = None
         self.cancelled = False
         self.finish_reason = None
+        self.held = None
+        self.saved = None
         self.arrived = self.last_time = time.perf_counter()
 
     def __iter__(self):
@@ -91,70 +94,77 @@ class Request:
 
 
 def shared_prefix(a, b):
-    n = 0
-    for x, y in zip(a, b):
-        if x != y:
-            break
+    n, end = 0, min(len(a), len(b))
+    # comparing whole pieces is much faster than going token by token
+    while n + PAGE <= end and a[n:n + PAGE] == b[n:n + PAGE]:
+        n += PAGE
+    while n < end and a[n] == b[n]:
         n += 1
     return n
 
 
 class BatchEngine:
-    def __init__(self, weights, config, slots=8, max_len=2048, chunk=256, reuse=True, max_waiting=64):
-        if chunk < 1 or max_waiting < 1:
-            raise ValueError("chunk and max_waiting must be at least 1")
+    """Runs up to `slots` requests at once from a cache of `cache_tokens`, by default enough for every request to be
+    `max_len` long. With less, the newest requests move to CPU memory when the cache runs out."""
+
+    def __init__(self, weights, config, slots=8, max_len=2048, chunk=256, reuse=True, max_waiting=64,
+                 cache_tokens=None, width=kernels.MAX_BATCH):
+        if min(slots, chunk, max_waiting, width) < 1:
+            raise ValueError("slots, chunk, max_waiting and width must be at least 1")
+        if cache_tokens is None:
+            cache_tokens = slots * max_len
+        if cache_tokens < max_len:
+            raise ValueError(f"the cache must hold at least one request of {max_len} tokens")
         self.weights = weights
         self.config = config
+        self.slots = slots
         self.max_len = max_len
         self.chunk = chunk
         self.reuse = reuse
         self.device = weights["model.norm.weight"].device
-        self.slots = [None] * slots
         self.waiting = deque()
         self.max_waiting = max_waiting
         self.changed = threading.Condition()
         self.failed = None
 
-        # the tokens whose keys and values each slot holds, kept after a request ends so others can reuse them
-        self.tokens = [[] for _ in range(slots)]
-        self.used = [0] * slots
-        self.clock = 0
+        # both oldest first, and everything running is older than everything paused
+        self.running = []
+        self.paused = []
+        # what ended requests left in the cache for others to reuse, least recently used first
+        self.finished = []
+        self.cache = PagedCache(config, cache_tokens, self.device)
 
-        shape = (config.num_hidden_layers, slots, config.num_key_value_heads, max_len, config.head_dim)
-        self.k_cache = torch.zeros(shape, device=self.device)
-        self.v_cache = torch.zeros(shape, device=self.device)
-        self.tok = torch.zeros(slots, 1, dtype=torch.long, device=self.device)
-        self.pos = torch.zeros(slots, dtype=torch.long, device=self.device)
-        # the graphs read these by address, so they must stay alive
+        # the INT8 kernel takes up to 8 rows, so more requests than that take turns
+        self.width = min(width, slots)
+        self.columns = pages_for(max_len)
+        # the graphs read all of these by address, so they must stay alive
+        self.inputs = torch.zeros(self.width * (2 + self.columns), dtype=torch.long, device=self.device)
+        tok, self.pos, table = self.inputs.split([self.width, self.width, self.width * self.columns])
+        self.tok, self.table = tok.view(-1, 1), table.view(self.width, self.columns)
         self.cos, self.sin = (t.to(self.device) for t in rope_tables(max_len, config.head_dim, config.rope_theta))
-        self.positions = torch.arange(max_len, device=self.device)
+        self.positions = torch.arange(self.columns * PAGE, device=self.device)
 
-        self.sizes = sorted({min(2 ** i, slots) for i in range(slots.bit_length() + 1)})
+        self.sizes = sorted({min(2 ** i, self.width) for i in range(self.width.bit_length() + 1)})
         self.steps = {b: self.compile(b) for b in self.sizes}
-        # every step writes to all slots, so slots that aren't decoding write to the last position, which no request uses
-        self.parked = max_len - 1
-        self.pos.fill_(self.parked)
 
         threading.Thread(target=self.loop, daemon=True).start()
 
-    def step(self, b):
-        logits = decode_step(self.tok[:b], self.pos[:b], self.weights, self.config, self.k_cache[:, :b],
-                             self.v_cache[:, :b], self.cos, self.sin, self.positions)
-        self.pos[:b].add_(1).clamp_(max=self.max_len - 1)
-        return logits[:, -1, :]
+    def step(self, b, columns):
+        return decode_step(self.tok[:b], self.pos[:b], self.weights, self.config, self.cache.k, self.cache.v,
+                           self.cos, self.sin, self.positions[:columns * PAGE], self.table[:b, :columns])[:, -1, :]
 
     @torch.no_grad()
     def compile(self, b):
         if self.device.type != "cuda":
-            return lambda: self.step(b)
+            return lambda: self.step(b, self.pos[:b].max().item() // PAGE + 1)
         side = torch.cuda.Stream()
         side.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(side):
-            self.step(b)
+            self.step(b, self.columns)
         torch.cuda.current_stream().wait_stream(side)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            logits = self.step(b)
+            logits = self.step(b, self.columns)
 
         def replay():
             graph.replay()
@@ -184,124 +194,187 @@ class BatchEngine:
             self.waiting.remove(req)
             req.end("cancelled")
 
-    def finish(self, slot, reason, item=None):
-        req, self.slots[slot] = self.slots[slot], None
+    def finish(self, req, reason, item=None):
+        (self.paused if req in self.paused else self.running).remove(req)
+        held, req.held, req.saved = req.held, None, None
+        used = pages_for(len(held.tokens)) if self.reuse else 0
+        self.cache.release(held.pages[used:])
+        if held.pages[:used]:
+            self.finished.append(Held(held.tokens, held.pages[:used]))
         self.report()
         req.end(reason, item)
-        self.clock += 1
-        self.used[slot] = self.clock
-        self.pos[slot] = self.parked
 
-    def advance(self, slot, token):
-        req = self.slots[slot]
+    def advance(self, req, token):
         if req.cancelled:
-            return self.finish(slot, "cancelled")
+            return self.finish(req, "cancelled")
         if token in self.config.eos_token_ids:
-            return self.finish(slot, "stop")
+            return self.finish(req, "stop")
         if req.count < req.max_tokens:
             req.send(token)
         if req.count >= req.max_tokens:
-            return self.finish(slot, "length")
-        self.tok[slot, 0] = token
+            return self.finish(req, "length")
 
-    def copy(self, source, target, n):
-        for cache in (self.k_cache, self.v_cache):
-            cache[:, target, :, :n] = cache[:, source, :, :n]
-        self.tokens[target] = self.tokens[source][:n]
-        self.used[target] = self.used[source]
+    def pages_needed(self, req, tokens):
+        """Pages for the whole prompt, or for what the request has by now, and one more token."""
+        return pages_for(min(max(len(req.prompt), tokens) + 1, self.max_len))
 
-    def claim(self, prompt):
-        """Picks a slot and fills it with the longest prefix of the prompt that any slot already holds."""
-        matches = [shared_prefix(held, prompt[:-1]) if self.reuse else 0 for held in self.tokens]
-        n = max(matches)
-        source = matches.index(n) if n else None
-        # low slots keep the batch small
-        free = [s for s, r in enumerate(self.slots) if r is None]
-        slot = free[0]
-        spare = [s for s in free[1:] if s != source]
-        if self.reuse and spare and len(self.tokens[slot]) > (n if slot == source else 0):
-            oldest = min(spare, key=self.used.__getitem__)
-            if self.used[oldest] < self.used[slot]:
-                self.copy(slot, oldest, len(self.tokens[slot]))
-        if source is not None and source != slot:
-            self.copy(source, slot, n)
-        self.tokens[slot] = prompt[:n]
+    def room(self, keep=()):
+        """Pages that are free or would be if ended requests were forgotten, except those in keep."""
+        return self.cache.count - len({*keep, *(p for r in self.running for p in r.held.pages)})
+
+    def make_room(self, n):
+        while len(self.cache.free) < n and self.finished:
+            self.cache.release(self.finished.pop(0).pages)
+        return len(self.cache.free) >= n
+
+    def longest_match(self, prompt):
+        """What already holds the longest start of the prompt. The last token always runs, its logits are needed."""
+        best, source = 0, None
+        if self.reuse:
+            for held in (*self.finished, *(r.held for r in self.running)):
+                n = shared_prefix(held.tokens, prompt[:-1])
+                if n > best:
+                    best, source = n, held
+        return best, source
+
+    def claim(self, req):
+        """Gives a new request pages for its prompt, sharing those that hold the same start. False if there is no room."""
+        n, source = self.longest_match(req.prompt)
+        need = self.pages_needed(req, 0)
+        # a match that ends inside a page needs both that page and its copy for a moment, so it can be too much
+        for n in (n, n - n % PAGE):
+            match = source.pages[:pages_for(n)] if source else []
+            full = n // PAGE
+            if need - full <= self.room(match):
+                break
+        else:
+            return False
+        if source in self.finished:
+            self.finished.remove(source)
+            self.finished.append(source)
+        self.cache.share(match)
+        self.make_room(need - full)
+        fresh = self.cache.take(need - full)
+        if n % PAGE:
+            self.cache.copy(match[-1], fresh[0])
+            self.cache.release(match[-1:])
+        req.held = Held(req.prompt[:n], match[:full] + fresh)
         metrics.prompt_tokens.labels("cache").inc(n)
-        metrics.prompt_tokens.labels("computed").inc(len(prompt) - n)
-        return slot
+        metrics.prompt_tokens.labels("computed").inc(len(req.prompt) - n)
+        return True
+
+    def pause(self, req):
+        held = req.held
+        try:
+            req.saved = self.cache.save(held.pages[:pages_for(len(held.tokens))])
+        except Exception as e:
+            return self.finish(req, "error", e)
+        self.running.remove(req)
+        self.paused.insert(0, req)
+        self.cache.release(held.pages)
+        held.pages = []
+        metrics.pauses.inc()
+
+    def resume(self, req):
+        need = self.pages_needed(req, len(req.held.tokens))
+        if need > self.room():
+            return False
+        self.make_room(need)
+        req.held.pages = self.cache.take(need)
+        self.cache.load(req.held.pages[:pages_for(len(req.held.tokens))], req.saved)
+        req.saved = None
+        self.paused.remove(req)
+        self.running.append(req)
+        return True
+
+    def grow(self, req):
+        """Makes sure the next token has a page. The newest requests give way, so the oldest always gets to finish."""
+        if len(req.held.tokens) < len(req.held.pages) * PAGE:
+            return
+        while not self.make_room(1):
+            self.pause(self.running[-1])
+            if req not in self.running:
+                return
+        req.held.pages += self.cache.take(1)
 
     def idle(self):
         """Sleeps until there is something to do."""
         with self.changed:
-            while not self.waiting and not any(self.slots):
+            while not self.waiting and not self.running and not self.paused:
                 self.changed.wait()
 
     def admit(self):
-        for slot, req in enumerate(self.slots):
-            if req and req.cancelled:
-                self.finish(slot, "cancelled")
+        for req in [r for r in (*self.running, *self.paused) if r.cancelled]:
+            self.finish(req, "cancelled")
+        while self.paused and self.resume(self.paused[0]):
+            pass
         with self.changed:
             self.drop_waiting()
-            while self.waiting and None in self.slots:
-                req = self.waiting[0]
-                self.slots[self.claim(req.prompt)] = req
-                self.waiting.popleft()
+            while self.waiting and not self.paused and len(self.running) < self.slots and self.claim(self.waiting[0]):
+                self.running.append(self.waiting.popleft())
             self.report()
 
     def report(self):
         with self.changed:
             metrics.waiting.set(len(self.waiting))
-            metrics.running.set(sum(r is not None for r in self.slots))
+            metrics.running.set(len(self.running))
+            metrics.paused.set(len(self.paused))
 
-    def prefilled(self, slot):
-        return len(self.tokens[slot]) >= len(self.slots[slot].prompt)
+    def prefilled(self, req):
+        return len(req.held.tokens) >= len(req.prompt)
 
     def prefill(self):
         """Runs one chunk of the oldest unfinished prompt."""
-        slots = [s for s, r in enumerate(self.slots) if r and not self.prefilled(s)]
-        if not slots:
+        req = next((r for r in self.running if not self.prefilled(r)), None)
+        if req is None:
             return
-        slot = min(slots, key=lambda s: self.slots[s].arrived)
-        req = self.slots[slot]
         try:
-            start = len(self.tokens[slot])
+            held = req.held
+            start = len(held.tokens)
             part = req.prompt[start:start + self.chunk]
-            end = start + len(part)
-            cache = [(k[slot:slot + 1, :, :start], v[slot:slot + 1, :, :start])
-                     for k, v in zip(self.k_cache, self.v_cache)]
-            logits, cache = forward(torch.tensor([part], device=self.device), self.weights, self.config, cache,
-                                    last_only=True)
-            for i, (k, v) in enumerate(cache):
-                self.k_cache[i, slot, :, start:end] = k[0, :, start:]
-                self.v_cache[i, slot, :, start:end] = v[0, :, start:]
-            self.tokens[slot] += part
-            if self.prefilled(slot):
-                self.pos[slot] = end
-                self.advance(slot, req.pick(logits[0, -1]).item())
+            logits, _ = forward(torch.tensor([part], device=self.device), self.weights, self.config,
+                                PromptCache(self.cache, held.pages, start, start + len(part)), last_only=True)
+            held.tokens += part
+            if self.prefilled(req):
+                self.advance(req, req.pick(logits[0, -1]).item())
         except Exception as e:
-            self.finish(slot, "error", e)
+            self.finish(req, "error", e)
 
     def decode(self):
-        active = [s for s, r in enumerate(self.slots) if r and self.prefilled(s)]
-        if not active:
-            return
+        for req in list(self.running):
+            if req in self.running and self.prefilled(req):
+                self.grow(req)
+        ready = [r for r in self.running if self.prefilled(r)]
+        for i in range(0, len(ready), self.width):
+            self.decode_batch(ready[i:i + self.width])
+
+    def fill_inputs(self, reqs):
+        empty = [0] * (self.width - len(reqs))
+        values = [r.last for r in reqs] + empty + [len(r.held.tokens) for r in reqs] + empty
+        for r in reqs:
+            values += r.held.pages + [0] * (self.columns - len(r.held.pages))
+        values += [0] * (len(self.inputs) - len(values))
+        self.inputs.copy_(torch.tensor(values))
+
+    def decode_batch(self, reqs):
         try:
-            logits = self.steps[next(b for b in self.sizes if b > active[-1])]()
-            for s in active:
-                self.tokens[s].append(self.slots[s].last)
+            self.fill_inputs(reqs)
+            logits = self.steps[next(b for b in self.sizes if b >= len(reqs))]()
+            for req in reqs:
+                req.held.tokens.append(req.last)
             picks = {}
-            for s in active:
+            for row, req in enumerate(reqs):
                 try:
-                    picks[s] = self.slots[s].pick(logits[s])
+                    picks[req] = req.pick(logits[row])
                 except Exception as e:
-                    self.finish(s, "error", e)
+                    self.finish(req, "error", e)
             if picks:
-                for s, token in zip(picks, torch.stack(list(picks.values())).tolist()):
-                    self.advance(s, token)
+                for req, token in zip(picks, torch.stack(list(picks.values())).tolist()):
+                    self.advance(req, token)
         except Exception as e:
-            for s in active:
-                if self.slots[s] is not None:
-                    self.finish(s, "error", e)
+            for req in reqs:
+                if req in self.running:
+                    self.finish(req, "error", e)
 
     @torch.no_grad()
     def loop(self):
@@ -318,8 +391,8 @@ class BatchEngine:
         """Nothing can run after this, so nobody may be left waiting."""
         with self.changed:
             self.failed = error
-            left = [r for r in (*self.slots, *self.waiting) if r]
-            self.slots = [None] * len(self.slots)
+            left = [*self.running, *self.paused, *self.waiting]
+            self.running, self.paused = [], []
             self.waiting.clear()
             self.report()
         for req in left:

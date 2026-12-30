@@ -249,9 +249,9 @@ Combined throughput, 100 greedy tokens per request, median of 3 ([`bench_batchin
 
 INT8 gains less from batching since each step already reads 4x fewer bytes, but stays ahead of FP32 at every load (1.68x for one request, 1.10x for eight). A lone request is 31% slower than the single-request path because it attends over its full 2048-token slot.
 
-**Load test**, all clients fired at once with `asyncio.gather` ([`bench_app`](benchmark/bench_app.py)), FP32, up to 100 tokens each, median of 3:
+**Load test**, one burst with one request per client, FP32, up to 100 tokens each, median of 3:
 
-| Clients | One at a time: p50 / p95 / req/s | Batched: p50 / p95 / req/s |
+| Clients | One at a time: p50 / slowest / req/s | Batched: p50 / slowest / req/s |
 |---|---|---|
 | 1 | 0.77 s / 0.77 s / 1.30 | 1.53 s / 1.53 s / 0.65 |
 | 4 | 2.50 s / 2.68 s / 1.49 | 2.00 s / 2.00 s / 2.00 |
@@ -261,7 +261,7 @@ Serving INT8 (before the output layer was quantized): 1.22, 1.81 and 2.78 s p50 
 
 On CPU (50-token replies), one request at a time:
 
-| Clients | p50 | p95 | Req/s |
+| Clients | p50 | Slowest | Req/s |
 |---|---|---|---|
 | 1 | 10.28 s | 10.28 s | 0.10 |
 | 4 | 58.13 s | 77.89 s | 0.05 |
@@ -334,7 +334,7 @@ Run any of these with `python -m <name>`:
 | `benchmark.bench_int8_speed` | FP32 and INT8 decode, with and without CUDA graphs |
 | `benchmark.bench_int8_batch` | kernel at batch 1 to 8 vs dequantize and cuBLAS |
 | `benchmark.bench_batching` | batched vs one at a time throughput |
-| `benchmark.bench_app` | server load test, p50 / p95 latency |
+| `benchmark.bench_app` | server load test, 200 requests per level, p50 / p95 / p99 to first token and full reply |
 | `benchmark.bench_bandwidth` | achieved bandwidth per step and time per kernel group |
 | `benchmark.bench_baselines [llama-bench.exe model.gguf]` | Hugging Face, llama.cpp and this engine, draws `baselines.svg` |
 | `benchmark.profile_trace` + `analyze_trace` | nvprof timeline, per-projection table, `timeline.svg` and `fusion.svg` |
@@ -367,5 +367,5 @@ nvcc -O3 -arch=sm_61 -lcublas -o int8_gemv.exe int8_gemv.cu
 
 ## License
 
-MIT License © 2026 Bharat Jassal
+[MIT License](LICENSE) © 2026 Bharat Jassal
 Contact: jassal.bharat18@gmail.com

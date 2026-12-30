@@ -345,6 +345,8 @@ Run any of these with `python -m <name>`:
 | `benchmark.bench_int8_batch` | kernel at batch 1 to 8 vs dequantize and cuBLAS |
 | `benchmark.bench_attention` | attention kernel on and off, per layer and end to end, draws `attention.svg` |
 | `benchmark.bench_speculative` | speculative decoding on and off, per kind of prompt, draws `speculative.svg` |
+| `benchmark.speculation_model` | predicts how many tokens per step speculative decoding needs to pay off, from the timings above. No GPU needed |
+| `benchmark.bench_break_even` | tests those predictions on a GPU, one engine setup at a time |
 | `benchmark.bench_batching` | batched vs one at a time throughput |
 | `benchmark.bench_app` | server load test, 200 requests per level, p50 / p95 / p99 to first token and full reply |
 | `benchmark.bench_prefill` | pauses in running chats when long prompts arrive, prefix cache speedup, draws `prefill.svg` |

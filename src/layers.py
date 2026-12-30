@@ -6,10 +6,14 @@ from src import kernels
 
 USE_FUSED = True
 USE_ATTENTION_KERNEL = True
+USE_SMALL_KERNELS = True  # RMSNorm, RoPE and SiLU
 
 
 def use_kernels(x):
     return USE_FUSED and x.is_cuda and kernels.available()
+
+def use_small_kernels(x):
+    return USE_SMALL_KERNELS and use_kernels(x)
 
 def use_attention_kernel(x, head_dim):
     return USE_ATTENTION_KERNEL and head_dim == kernels.HEAD_DIM and use_kernels(x)
@@ -31,7 +35,7 @@ def embedding(token_ids, embed_weight):
     return embed_weight[token_ids]
 
 def rmsnorm(x, weight, eps):
-    if use_kernels(x):
+    if use_small_kernels(x):
         return kernels.rmsnorm(x, weight, eps)
     squared = x * x
     mean_squared = squared.mean(dim=-1, keepdim=True)
@@ -40,7 +44,7 @@ def rmsnorm(x, weight, eps):
     return normalized * weight
 
 def add_rmsnorm(x, residual, weight, eps):
-    if use_kernels(x):
+    if use_small_kernels(x):
         return kernels.add_rmsnorm(x, residual, weight, eps)
     x = x + residual
     return x, rmsnorm(x, weight, eps)
@@ -65,13 +69,13 @@ def apply_rope(x, cos, sin):
     return (x * cos) + (rotate_half(x) * sin)
 
 def rope_(qkv, cos_table, sin_table, pos, heads, head_dim):
-    if use_kernels(qkv):
+    if use_small_kernels(qkv):
         return kernels.rope_(qkv, cos_table, sin_table, pos, heads, head_dim)
     x = qkv.view(-1, qkv.shape[-1])[:, :heads * head_dim].view(-1, heads, head_dim)
     x.copy_(apply_rope(x, cos_table[pos][:, None], sin_table[pos][:, None]))
 
 def silu_mul(gate_up):
-    if use_kernels(gate_up):
+    if use_small_kernels(gate_up):
         return kernels.silu_mul(gate_up)
     gate, up = gate_up.chunk(2, dim=-1)
     return F.silu(gate) * up

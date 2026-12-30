@@ -32,6 +32,7 @@ def main():
     cfg = ModelConfig.from_json("model/config.json")
     ids = build_ids(tok, device)
 
+    greedy_cached(ids, weights, cfg, max_new_tokens=5)
     rows = []
     for n in LENGTHS:
         if RUN_NAIVE:

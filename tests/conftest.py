@@ -50,7 +50,15 @@ def tiny_hf(tiny_cfg):
                          intermediate_size=tiny_cfg.intermediate_size, rms_norm_eps=tiny_cfg.rms_norm_eps,
                          rope_parameters={"rope_type": "default", "rope_theta": tiny_cfg.rope_theta},
                          tie_word_embeddings=True, initializer_range=0.2)
-    return Qwen2ForCausalLM(config).float().eval()
+    model = Qwen2ForCausalLM(config).float().eval()
+    # Hugging Face starts biases at 0 and norms at 1, which would hide mistakes in either
+    with torch.no_grad():
+        for name, p in model.named_parameters():
+            if name.endswith("bias"):
+                p.normal_(std=0.2)
+            elif "norm" in name:
+                p.uniform_(0.5, 1.5)
+    return model
 
 
 @pytest.fixture(scope="session")

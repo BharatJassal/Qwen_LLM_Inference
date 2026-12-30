@@ -40,7 +40,8 @@ def batched(engine, n):
 
 print(f"{'weights':>7} | {'requests':>8} | {'one at a time tok/s':>19} | {'batched tok/s':>13} | {'speedup':>7}")
 for name, weights in [("fp32", fp32), ("int8", int8)]:
-    engine = BatchEngine(weights, cfg, slots=8)
+    # every request sends the same prompt, so the prefix cache would skip the work being compared
+    engine = BatchEngine(weights, cfg, slots=8, reuse=False)
     one_at_a_time(weights, 1)
     batched(engine, 1)
     for n in [1, 4, 8]:

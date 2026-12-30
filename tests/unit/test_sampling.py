@@ -23,6 +23,18 @@ class TestSample:
     def test_top_p_keeps_the_smallest_set_that_reaches_p(self, top_p, allowed):
         assert set(self.draws(1.0, top_p).tolist()) == allowed
 
+    def test_top_p_stops_exactly_at_p(self):
+        self.PROBS = torch.tensor([0.5, 0.25, 0.25])
+        assert set(self.draws(1.0, 0.5).tolist()) == {0}
+
+    def test_almost_zero_temperature_is_greedy(self):
+        assert sample(self.PROBS.log() * 20, 1e-40, 0.9).item() == 1
+
+    def test_input_is_not_changed(self):
+        logits = self.PROBS.log()
+        sample(logits, 0.8, 0.5)
+        assert torch.equal(logits, self.PROBS.log())
+
     def test_draws_follow_the_probabilities(self):
         freq = torch.bincount(self.draws(1.0, 1.0, n=5000), minlength=4) / 5000
         assert torch.allclose(freq, self.PROBS, atol=0.03)

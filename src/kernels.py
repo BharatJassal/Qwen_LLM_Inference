@@ -1,7 +1,7 @@
 import os
 import warnings
 import torch
-from torch.utils.cpp_extension import load
+from torch.utils.cpp_extension import load, _get_build_directory
 
 MAX_BATCH = 8
 HEAD_DIM = 64
@@ -13,6 +13,9 @@ _failed = False
 def _load():
     global _ext, _failed
     if _ext is None and not _failed:
+        lock = os.path.join(_get_build_directory("qwen_kernels", False), "lock")
+        if os.path.exists(lock):
+            warnings.warn(f"Waiting for another kernel build. If none is running, an earlier one was killed: delete {lock}")
         here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "cuda")
         try:
             _ext = load(name="qwen_kernels", sources=[os.path.join(here, s) for s in SOURCES], verbose=True)

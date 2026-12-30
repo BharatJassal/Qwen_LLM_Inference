@@ -37,6 +37,7 @@ class ChatClient {
     if (resp.status === 429) return "the server is full, try again in a moment";
     try {
       const { detail } = await resp.json();
+      if (resp.status === 400) return `${detail}. Lower max tokens or start a new chat`;
       if (Array.isArray(detail)) return detail.map(d => `${d.loc.at(-1)}: ${d.msg}`).join("; ");
       return detail || resp.statusText;
     } catch {
@@ -100,7 +101,7 @@ class ChatPage {
     try {
       const settings = {
         messages,
-        max_tokens: parseInt($("maxTokens").value),
+        max_tokens: parseInt($("maxTokens").value) || parseInt($("maxTokens").defaultValue),
         temperature: parseFloat($("temperature").value),
         top_p: parseFloat($("topP").value),
       };

@@ -1,31 +1,52 @@
 import json
 import time
 import uuid
-from typing import Literal, Optional
-from pydantic import BaseModel, Field
+from typing import Annotated, Literal, Optional
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
 MODEL_NAME = "qwen2.5-0.5b-instruct"
+# far more than fits in the model, but small enough to tokenize quickly
+MAX_CHARS = 100_000
+
+
+def valid_unicode(text):
+    text.encode("utf-8")
+    return text
+
+
+Text = Annotated[str, Field(max_length=MAX_CHARS), AfterValidator(valid_unicode)]
 
 
 class Message(BaseModel):
     role: Literal["system", "user", "assistant"]
-    content: str
+    content: Text
+
+
+class StreamOptions(BaseModel):
+    include_usage: bool = False
 
 
 class ChatRequest(BaseModel):
-    messages: list[Message] = Field(min_length=1)
+    # options this server does not support are errors instead of being ignored
+    model_config = ConfigDict(extra="forbid")
+
+    messages: list[Message] = Field(min_length=1, max_length=200)
     model: str = MODEL_NAME
     max_tokens: Optional[int] = Field(None, ge=1)
     max_completion_tokens: Optional[int] = Field(None, ge=1)
     temperature: float = Field(0.7, ge=0.0, le=2.0)
     top_p: float = Field(0.9, gt=0.0, le=1.0)
     stream: bool = False
-    # not supported, so asking for them is an error instead of being ignored
+    stream_options: Optional[StreamOptions] = None
     n: Literal[1] = 1
     stop: None = None
+    user: Optional[str] = None
 
     def limit(self):
         return self.max_completion_tokens or self.max_tokens
+
+    def wants_usage(self):
+        return bool(self.stream_options and self.stream_options.include_usage)
 
 
 def model_list():
@@ -36,17 +57,21 @@ def envelope(kind):
     return {"id": f"chatcmpl-{uuid.uuid4().hex}", "object": kind, "created": int(time.time()), "model": MODEL_NAME}
 
 
+def usage(reply):
+    return {"prompt_tokens": len(reply.prompt), "completion_tokens": reply.count,
+            "total_tokens": len(reply.prompt) + reply.count}
+
+
 def chat_response(reply, text):
     return {
         **envelope("chat.completion"),
         "choices": [{"index": 0, "message": {"role": "assistant", "content": text},
                      "finish_reason": reply.finish_reason}],
-        "usage": {"prompt_tokens": len(reply.prompt), "completion_tokens": reply.count,
-                  "total_tokens": len(reply.prompt) + reply.count},
+        "usage": usage(reply),
     }
 
 
-def chat_chunks(reply, pieces):
+async def chat_chunks(reply, pieces, with_usage=False):
     head = envelope("chat.completion.chunk")
 
     def event(delta, finish_reason=None):
@@ -54,7 +79,9 @@ def chat_chunks(reply, pieces):
         return f"data: {json.dumps({**head, 'choices': [choice]})}\n\n"
 
     yield event({"role": "assistant", "content": ""})
-    for text in pieces:
+    async for text in pieces:
         yield event({"content": text})
     yield event({}, reply.finish_reason)
+    if with_usage:
+        yield f"data: {json.dumps({**head, 'choices': [], 'usage': usage(reply)})}\n\n"
     yield "data: [DONE]\n\n"

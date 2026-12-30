@@ -1,5 +1,11 @@
+from types import SimpleNamespace
 import pytest
+import torch
+import torch.nn.functional as F
 from src import kernels, layers
+from src.model import decode_step
+from src.quantize import dequantize_weight
+from tests.base import max_error
 
 
 class TestKernelFallback:
@@ -25,6 +31,13 @@ class TestKernelFallback:
             kernels.available()
         assert self.builds == 1
 
+    @pytest.mark.filterwarnings("ignore:CUDA kernels failed")
+    def test_warns_about_a_lock_left_by_a_killed_build(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(kernels, "_get_build_directory", lambda name, verbose: str(tmp_path))
+        (tmp_path / "lock").touch()
+        with pytest.warns(UserWarning, match="delete .*lock"):
+            kernels.available()
+
 
 class TestAttentionKernelSwitch:
     @pytest.fixture(autouse=True)
@@ -38,3 +51,71 @@ class TestAttentionKernelSwitch:
     def test_can_be_switched_off(self, monkeypatch):
         monkeypatch.setattr(layers, "USE_ATTENTION_KERNEL", False)
         assert not layers.use_attention_kernel(None, 64)
+
+
+class FakeKernels:
+    """The CUDA extension written in PyTorch, with the same argument order as cuda/bindings.cpp."""
+
+    def __init__(self):
+        self.calls = set()
+
+    def int8_gemv(self, w, scale, x, bias=None):
+        self.calls.add("int8_gemv")
+        assert scale.shape == (w.shape[0],) and x.dim() == 2 and x.is_contiguous()
+        return F.linear(x, dequantize_weight(w, scale[:, None]), bias)
+
+    def rmsnorm(self, x, weight, eps, residual=None):
+        self.calls.add("rmsnorm")
+        total = x if residual is None else x + residual
+        out = total / (total.pow(2).mean(-1, keepdim=True) + eps).sqrt() * weight
+        return [out] if residual is None else [total, out]
+
+    def rope_(self, x, cos, sin, pos, heads, head_dim):
+        self.calls.add("rope_")
+        rows = x.view(len(pos), -1)[:, :heads * head_dim].view(len(pos), heads, head_dim)
+        rows.copy_(layers.apply_rope(rows, cos[pos][:, None], sin[pos][:, None]))
+
+    def silu_mul(self, gate_up):
+        self.calls.add("silu_mul")
+        gate, up = gate_up.chunk(2, dim=-1)
+        return F.silu(gate) * up
+
+    def attention(self, qkv, k_cache, v_cache, pos, threads):
+        self.calls.add("attention")
+        slots, kv, length, dim = k_cache.shape
+        plain = layers.rows_and_mask(pos, torch.arange(length), slots)
+        return layers.cached_attention(qkv, k_cache, v_cache, pos, qkv.shape[-1] // dim - 2 * kv, plain)
+
+
+class TestKernelWiring:
+    @pytest.fixture
+    def ext(self, monkeypatch, tiny_cfg):
+        ext = FakeKernels()
+        monkeypatch.setattr(kernels, "_ext", ext)
+        monkeypatch.setattr(kernels, "HEAD_DIM", tiny_cfg.head_dim)
+        return ext
+
+    def step(self, model):
+        shape = (model.cfg.num_hidden_layers, 3, model.cfg.num_key_value_heads, 12, model.cfg.head_dim)
+        noise = torch.Generator().manual_seed(0)
+        k_cache, v_cache = (torch.randn(shape, generator=noise) for _ in range(2))
+        cos, sin = layers.rope_tables(12, model.cfg.head_dim, model.cfg.rope_theta)
+        logits = decode_step(torch.tensor([[7], [8], [9]]), torch.tensor([5, 2, 0]), model.weights, model.cfg,
+                             k_cache, v_cache, cos, sin, torch.arange(12))
+        return logits, k_cache, v_cache
+
+    def test_a_step_through_the_kernels_matches_pytorch(self, tiny_int8, ext, monkeypatch):
+        plain = self.step(tiny_int8)
+        assert not ext.calls
+        monkeypatch.setattr(layers, "use_kernels", lambda x: True)
+        fused = self.step(tiny_int8)
+        assert ext.calls == {"int8_gemv", "rmsnorm", "rope_", "silu_mul", "attention"}
+        assert all(max_error(a, b) < 1e-4 for a, b in zip(fused, plain))
+
+    @pytest.mark.parametrize("on_gpu, switch, built, used", [
+        (True, True, True, True), (False, True, True, False), (True, False, True, False), (True, True, False, False),
+    ], ids=["used", "cpu tensor", "switched off", "not built"])
+    def test_when_kernels_are_used(self, monkeypatch, on_gpu, switch, built, used):
+        monkeypatch.setattr(layers, "USE_FUSED", switch)
+        monkeypatch.setattr(kernels, "available", lambda: built)
+        assert layers.use_kernels(SimpleNamespace(is_cuda=on_gpu)) is used

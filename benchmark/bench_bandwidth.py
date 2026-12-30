@@ -12,6 +12,7 @@ from benchmark.analyze_trace import category
 SPEC_GBS = 484
 MAX_LEN = 512
 STEPS = 200
+FILLED = 300  # cached tokens at the first step, so attention does a realistic amount of work
 GB = 1e9
 
 cfg = ModelConfig.from_json("model/config.json")
@@ -59,13 +60,15 @@ def decode_graph(weights):
     with torch.cuda.graph(graph):
         step()
     # the attention kernel stops at the current position, PyTorch reads the whole cache every step
-    rows = (STEPS + 1) / 2 if use_attention_kernel(k_cache, cfg.head_dim) else MAX_LEN
+    rows = FILLED + (STEPS + 1) / 2 if use_attention_kernel(k_cache, cfg.head_dim) else MAX_LEN
     kv_bytes = 2 * k_cache.numel() * k_cache.element_size() * rows / MAX_LEN
+    # the graph reads these by address, so they must stay alive
+    graph.inputs = (k_cache, v_cache, cos, sin, positions, tok)
     return graph, pos, kv_bytes
 
 
 def kernel_times(graph, pos, reps=20):
-    pos.zero_()
+    pos.fill_(FILLED)
     with profile(activities=[ProfilerActivity.CUDA]) as prof:
         for _ in range(reps):
             graph.replay()
@@ -84,7 +87,7 @@ with torch.no_grad():
 
     for name, weights in [("fp32", fp32), ("int8", int8)]:
         graph, pos, kv_bytes = decode_graph(weights)
-        pos.zero_()
+        pos.fill_(FILLED)
         ms = time_ms(graph.replay, STEPS)
         weight_bytes = memory(weights)[0]
         gbs = (weight_bytes + kv_bytes) / (ms / 1000) / GB

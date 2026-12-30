@@ -25,6 +25,8 @@ class ModelConfig:
         if os.path.exists(gen_file):
             with open(gen_file, "r") as f:
                 eos += [t for t in as_list(json.load(f).get("eos_token_id", [])) if t not in eos]
+        if not config["tie_word_embeddings"]:
+            raise ValueError("models with a separate output layer are not supported")
         return cls(
             vocab_size = config["vocab_size"],
             hidden_size = config["hidden_size"],

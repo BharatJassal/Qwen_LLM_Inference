@@ -2,16 +2,12 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 import torch
 from src import batching
-from src.batching import BatchEngine, QueueFull, shared_prefix
+from src.batching import BatchEngine, EngineStopped, QueueFull, Request, shared_prefix
 
 
 class SteppedEngine(BatchEngine):
     def loop(self):
         pass
-
-    def admit(self):
-        if any(self.slots) or not self.waiting.empty():
-            super().admit()
 
     def tick(self, n=1):
         for _ in range(n):
@@ -65,6 +61,13 @@ class TestOutput:
         engine.tick(5)
         assert (list(req), req.finish_reason) == ([], "stop")
 
+    @pytest.mark.parametrize("temperature, top_p, expected", [(0.0, 1.0, {1}), (1.0, 0.7, {1, 3}), (1.0, 1.0, {0, 1, 2, 3})])
+    def test_each_request_uses_its_own_sampling_settings(self, temperature, top_p, expected):
+        torch.manual_seed(0)
+        logits = torch.tensor([0.15, 0.5, 0.05, 0.3]).log()
+        req = Request([1], 5, temperature, top_p)
+        assert {req.pick(logits).item() for _ in range(300)} == expected
+
 
 class TestChunkedPrefill:
     def test_a_long_prompt_does_not_stall_other_requests(self, make):
@@ -90,11 +93,18 @@ class TestChunkedPrefill:
         engine.tick(15)
         assert list(long) == no_eos.reply(prompt, 5)
 
-    def test_prompts_are_finished_in_order_of_arrival(self, make):
+    def test_the_oldest_prompt_is_loaded_first(self, make):
         engine = make(chunk=8)
-        first, second = (engine.submit(random_prompt(16, seed=s), 5, 0.0, 1.0) for s in range(2))
+        quick = engine.submit(random_prompt(5), 4, 0.0, 1.0)
+        engine.tick()
+        older = engine.submit(random_prompt(40, seed=1), 5, 0.0, 1.0)
         engine.tick(2)
-        assert first.count > 0 and second.count == 0
+        assert quick.finish_reason == "length"
+        newer = engine.submit(random_prompt(16, seed=2), 5, 0.0, 1.0)
+        engine.admit()
+        assert engine.slots.index(newer) < engine.slots.index(older)
+        engine.tick(3)
+        assert older.count > 0 and newer.count == 0
 
 
 class TestPrefixCache:
@@ -126,6 +136,17 @@ class TestPrefixCache:
     def test_two_alternating_chats_both_stay_cached(self, make):
         engine, a, b = make(), random_prompt(20, seed=1), random_prompt(20, seed=2)
         assert [self.reused(engine, p) for p in (a, b, a, b)] == [0, 0, 19, 19]
+
+    def test_replies_stay_right_when_chats_take_turns(self, make, no_eos):
+        engine = make(slots=2)
+        a, b = random_prompt(20, seed=1), random_prompt(20, seed=2)
+        for prompt in (a, b, a, b, torch.cat([b, a], dim=1), a):
+            assert engine.run(prompt) == no_eos.reply(prompt, 4)
+
+    def test_the_oldest_chat_is_forgotten_first(self, make):
+        engine = make(slots=2)
+        a, b, c = (random_prompt(20, seed=s) for s in range(3))
+        assert [self.reused(engine, p) for p in (a, b, a, c, a)] == [0, 0, 19, 0, 19]
 
     def test_can_be_turned_off(self, make):
         engine, prompt = make(reuse=False), random_prompt(20)
@@ -173,3 +194,94 @@ class TestLimits:
             with pytest.raises(RuntimeError, match="out of memory"):
                 next(req)
         assert engine.run(prompt, 5) == no_eos.reply(prompt, 5)
+
+    def test_a_failed_decode_step_reaches_every_client_and_the_engine_recovers(self, make, no_eos, monkeypatch):
+        engine, prompt = make(), random_prompt(10)
+        reqs = [engine.submit(random_prompt(5, seed=s), 20, 0.0, 1.0) for s in range(2)]
+        engine.tick(3)
+
+        def out_of_memory():
+            raise RuntimeError("CUDA out of memory")
+        with monkeypatch.context() as m:
+            m.setattr(engine, "steps", {b: out_of_memory for b in engine.sizes})
+            engine.tick()
+        for req in reqs:
+            assert req.finish_reason == "error"
+            with pytest.raises(RuntimeError, match="out of memory"):
+                list(req)
+        assert engine.run(prompt, 5) == no_eos.reply(prompt, 5)
+
+
+class TestFailures:
+    def test_one_bad_request_does_not_touch_the_others(self, make, no_eos, monkeypatch):
+        engine, prompt = make(), random_prompt(10)
+        good, bad = (engine.submit(prompt, 6, 0.0, 1.0) for _ in range(2))
+        engine.tick(3)
+
+        def broken(logits):
+            raise RuntimeError("no such token")
+        monkeypatch.setattr(bad, "pick", broken)
+        engine.tick(10)
+        assert (list(good), good.finish_reason) == (no_eos.reply(prompt, 6), "length")
+        assert bad.finish_reason == "error"
+
+    @pytest.mark.filterwarnings("error")
+    def test_nobody_hangs_when_the_engine_dies(self, no_eos, monkeypatch):
+        engine = BatchEngine(no_eos.weights, no_eos.cfg, slots=1, max_len=128)
+
+        def broken():
+            raise RuntimeError("device lost")
+        monkeypatch.setattr(engine, "decode", broken)
+        running, waiting = (engine.submit(random_prompt(5), 50, 0.0, 1.0) for _ in range(2))
+        for req in (running, waiting):
+            with pytest.raises(RuntimeError, match="device lost"):
+                list(req)
+        with pytest.raises(EngineStopped):
+            engine.submit(random_prompt(5), 5, 0.0, 1.0)
+
+    def test_tiny_temperature_is_greedy(self, make, no_eos):
+        prompt = random_prompt(10)
+        engine = make()
+        req = engine.submit(prompt, 5, 1e-40, 0.9)
+        engine.tick(6)
+        assert list(req) == no_eos.reply(prompt, 5)
+
+
+class TestLeaving:
+    def test_while_waiting(self, make):
+        engine = make(slots=1, max_waiting=1)
+        engine.submit(random_prompt(5), 50, 0.0, 1.0)
+        engine.tick()
+        req = engine.submit(random_prompt(5), 50, 0.0, 1.0)
+        req.close()
+        assert list(req) == []
+        # its place in the queue is free right away
+        engine.submit(random_prompt(5), 50, 0.0, 1.0)
+        assert req.finish_reason == "cancelled"
+
+    def test_a_waiting_request_never_runs(self, make):
+        engine = make(slots=1)
+        running = engine.submit(random_prompt(5), 3, 0.0, 1.0)
+        engine.tick()
+        waiting = engine.submit(random_prompt(5, seed=1), 3, 0.0, 1.0)
+        after = engine.submit(random_prompt(5, seed=2), 3, 0.0, 1.0)
+        waiting.close()
+        engine.tick(8)
+        assert running.finish_reason == after.finish_reason == "length"
+        assert waiting.count == 0 and engine.tokens[0][:5] == after.prompt
+
+    def test_while_another_prompt_is_loading(self, make):
+        engine = make(chunk=1)
+        first, second = (engine.submit(random_prompt(50, seed=s), 5, 0.0, 1.0) for s in range(2))
+        engine.tick()
+        second.close()
+        engine.tick()
+        assert second.finish_reason == "cancelled"
+        assert first.finish_reason is None
+
+    def test_wakes_a_reader(self, make):
+        req = make().submit(random_prompt(5), 5, 0.0, 1.0)
+        with ThreadPoolExecutor(1) as pool:
+            reader = pool.submit(list, req)
+            req.close()
+            assert reader.result(timeout=5) == []

@@ -1,13 +1,18 @@
+import asyncio
 import importlib
 import json
 import sys
+import threading
+import time
+import httpx
 import openai
 import pytest
 import torch
 import transformers
+import uvicorn
 from fastapi.testclient import TestClient
 from src import config, loader
-from src.batching import QueueFull, Request
+from src.batching import EngineStopped, QueueFull, Request
 from tests.base import Prompts
 
 REPLY = "Paris 👋"
@@ -20,11 +25,12 @@ class FakeEngine:
         self.seen = []
         self.requests = []
 
-    def submit(self, ids, *settings):
+    def submit(self, ids, max_tokens, temperature, top_p, out):
         if self.error:
             raise self.error
+        settings = (max_tokens, temperature, top_p)
         self.seen.append(settings)
-        req = Request(ids[0].tolist(), *settings)
+        req = Request(ids[0].tolist(), *settings, out)
         for token in self.reply.encode("utf-8"):
             req.send(token)
         req.finish_reason = "stop"
@@ -75,6 +81,13 @@ class TestGenerate:
         assert self.post(client, path, **bad).status_code == 422
         assert engine.seen == []
 
+    @pytest.mark.parametrize("body", ['{"prompt": "\\ud800"}', '{"prompt": "a", "temperature": NaN}',
+                                      json.dumps({"prompt": "a" * 100_001})], ids=["half a character", "nan", "huge"])
+    def test_input_that_breaks_things_is_rejected(self, client, engine, body):
+        r = client.post("/generate", content=body, headers={"Content-Type": "application/json"})
+        assert r.status_code == 422
+        assert engine.seen == []
+
     @pytest.mark.parametrize("path", ["/generate", "/generate/stream"])
     def test_prompt_plus_reply_must_fit(self, client, path):
         r = self.post(client, path, prompt="x" * 100, max_tokens=2000)
@@ -107,6 +120,80 @@ class TestOverload:
         r = client.post(path, json=body)
         assert r.status_code == 429
         assert r.headers["retry-after"] == "1"
+
+    def test_stopped_engine_returns_503(self, client, engine):
+        engine.error = EngineStopped("the engine stopped after an error")
+        assert client.post("/generate", json={"prompt": Prompts.FRANCE}).status_code == 503
+
+
+class TestDisconnect:
+    """A real server and real connections, because the test client can not hang up."""
+
+    CHAT = {"messages": [{"role": "user", "content": Prompts.SUNSET}], "max_tokens": 1900}
+    PLAIN = {"prompt": Prompts.SUNSET, "max_tokens": 1900}
+    CASES = [("/generate", PLAIN), ("/generate/stream", PLAIN),
+             ("/v1/chat/completions", CHAT), ("/v1/chat/completions", {**CHAT, "stream": True})]
+
+    @pytest.fixture
+    def server(self, module, monkeypatch):
+        monkeypatch.setattr(module.engine.config, "eos_token_ids", ())
+        config = uvicorn.Config(module.app, port=0, log_level="error")
+        server = uvicorn.Server(config)
+        thread = threading.Thread(target=server.run)
+        thread.start()
+        self.wait(lambda: server.started)
+        self.url = f"http://127.0.0.1:{server.servers[0].sockets[0].getsockname()[1]}"
+        yield module.engine
+        server.should_exit = True
+        thread.join()
+
+    def wait(self, condition, seconds=5):
+        deadline = time.time() + seconds
+        while not condition():
+            assert time.time() < deadline, "timed out"
+            time.sleep(0.005)
+
+    @pytest.mark.parametrize("path, body", CASES, ids=["plain", "stream", "chat", "chat stream"])
+    def test_leaving_frees_the_slot(self, server, path, body):
+        leave = threading.Event()
+
+        def visit():
+            with httpx.Client(base_url=self.url, timeout=0.3) as client:
+                try:
+                    with client.stream("POST", path, json=body) as r:
+                        for _ in r.iter_bytes():
+                            if leave.is_set():
+                                return
+                except httpx.ReadTimeout:
+                    pass
+        visitor = threading.Thread(target=visit)
+        visitor.start()
+        self.wait(lambda: any(server.slots))
+        req = next(r for r in server.slots if r)
+        self.wait(lambda: req.count > 5)
+        leave.set()
+        visitor.join()
+        self.wait(lambda: not any(server.slots), seconds=1)
+        assert req.finish_reason == "cancelled"
+        assert req.count < 1900
+
+    def test_open_streams_do_not_block_the_server(self, server, monkeypatch):
+        # nobody gets a token, so every stream just waits
+        monkeypatch.setattr(server, "admit", lambda: time.sleep(0.01))
+        monkeypatch.setattr(server, "max_waiting", 100)
+
+        async def go():
+            limits = httpx.Limits(max_connections=None)
+            async with httpx.AsyncClient(base_url=self.url, limits=limits, timeout=10) as client:
+                chats = [asyncio.create_task(client.post("/generate/stream", json=self.PLAIN)) for _ in range(80)]
+                while len(server.waiting) < 80:
+                    await asyncio.sleep(0.01)
+                assert (await client.get("/", timeout=2)).status_code == 200
+                for chat in chats:
+                    chat.cancel()
+                await asyncio.gather(*chats, return_exceptions=True)
+        asyncio.run(go())
+        self.wait(lambda: all(r.cancelled for r in server.waiting), seconds=2)
 
 
 class TestOpenAI:
@@ -153,19 +240,73 @@ class TestOpenAI:
         with pytest.raises(openai.UnprocessableEntityError):
             chat(**options)
 
+    @pytest.mark.parametrize("extra", [{"tools": []}, {"logprobs": True}, {"response_format": {"type": "json_object"}}], ids=str)
+    def test_options_it_does_not_know_are_errors(self, chat, engine, extra):
+        with pytest.raises(openai.UnprocessableEntityError):
+            chat(**extra)
+
+    def test_usage_at_the_end_of_a_stream(self, chat, engine):
+        last = list(chat(stream=True, stream_options={"include_usage": True}))[-1]
+        assert last.choices == []
+        assert last.usage.completion_tokens == len(REPLY.encode("utf-8"))
+        assert last.usage.total_tokens == last.usage.prompt_tokens + last.usage.completion_tokens
+
+    @pytest.mark.parametrize("stream", [False, True])
+    def test_finish_reason_says_when_a_reply_was_cut_off(self, chat, module, monkeypatch, stream):
+        monkeypatch.setattr(module.engine.config, "eos_token_ids", ())
+        r = chat(max_tokens=3, stream=stream)
+        assert (list(r)[-1] if stream else r).choices[0].finish_reason == "length"
+
+    @pytest.mark.parametrize("stream", [False, True])
+    def test_settings_messages_and_finish_reason_are_passed_on(self, chat, module, engine, monkeypatch, stream):
+        seen = []
+
+        def template(messages, **options):
+            seen.append((messages, options))
+            return "prompt"
+        monkeypatch.setattr(module.tok, "apply_chat_template", template)
+        submit = engine.submit
+
+        def cut_short(*args):
+            req = submit(*args)
+            req.finish_reason = "length"
+            return req
+        monkeypatch.setattr(engine, "submit", cut_short)
+        reply = chat(stream=stream, max_tokens=9, temperature=0.3, top_p=0.5)
+        last = list(reply)[-1] if stream else reply
+        assert last.choices[0].finish_reason == "length"
+        assert engine.seen == [(9, 0.3, 0.5)]
+        assert seen == [(self.MESSAGES, {"tokenize": False, "add_generation_prompt": True})]
+
     def test_model_list(self, client):
         assert client.get("/v1/models").json()["data"][0]["id"] == "qwen2.5-0.5b-instruct"
 
 
+class TestSettings:
+    @pytest.fixture
+    def load(self, module, monkeypatch):
+        def load(**env):
+            for name, value in env.items():
+                monkeypatch.setenv(name, value)
+            return importlib.reload(module).engine
+        return load
+
+    def test_environment_reaches_the_engine(self, load):
+        engine = load(PREFILL_CHUNK="7", PREFIX_CACHE="false", MAX_WAITING="3")
+        assert (engine.chunk, engine.reuse, engine.max_waiting) == (7, False, 3)
+
+    @pytest.mark.parametrize("name", ["PREFILL_CHUNK", "MAX_WAITING"])
+    def test_zero_is_refused_at_startup(self, load, name):
+        with pytest.raises(ValueError):
+            load(**{name: "0"})
+
+
 class TestOperations:
+    def test_chat_page_is_served(self, client):
+        assert "app.js" in client.get("/ui/").text
+
     def test_health(self, client):
         assert client.get("/").json() == {"status": "alive"}
-
-    def test_reply_is_closed_when_the_stream_ends(self, module, engine):
-        pieces = module.text_pieces(engine.submit(torch.tensor([[1]]), 5, 0.0, 1.0))
-        next(pieces)
-        pieces.close()
-        assert engine.requests[0].cancelled
 
     def test_metrics_count_requests_and_tokens(self, client):
         def read():

@@ -37,7 +37,9 @@ class TestLoadTest:
         test = self.run(handler, clients=4, requests=30)
         assert len(seen) == len(test.latency) == len(test.first_token) == 30
         assert peak == 4
-        assert {body["prompt"] for body in seen} == set(PROMPTS)
+        prompts = [body["prompt"] for body in seen]
+        assert len(set(prompts)) == 30
+        assert {p.split(". ", 1)[1] for p in prompts} == set(PROMPTS)
         assert all(first <= full for first, full in zip(test.first_token, test.latency))
 
     def test_a_failed_request_stops_the_test(self):

@@ -1,6 +1,8 @@
+import asyncio
 import queue
 import threading
 import time
+from collections import deque
 import torch
 from src import metrics
 from src.model import forward, decode_step
@@ -12,13 +14,32 @@ class QueueFull(Exception):
     pass
 
 
+class EngineStopped(Exception):
+    pass
+
+
+class AsyncQueue:
+    """Carries tokens from the engine thread to a coroutine, so a waiting stream does not hold a thread."""
+
+    def __init__(self):
+        self.loop = asyncio.get_running_loop()
+        self.items = asyncio.Queue()
+        self.get = self.items.get
+
+    def put(self, item):
+        try:
+            self.loop.call_soon_threadsafe(self.items.put_nowait, item)
+        except RuntimeError:
+            pass  # the server is shutting down and nobody is left to read
+
+
 class Request:
-    def __init__(self, prompt, max_tokens, temperature, top_p):
+    def __init__(self, prompt, max_tokens, temperature, top_p, out=None):
         self.prompt = prompt
         self.max_tokens = max_tokens
         self.temperature = temperature
         self.top_p = top_p
-        self.out = queue.Queue()
+        self.out = out or queue.Queue()
         self.count = 0
         self.last = None
         self.cancelled = False
@@ -29,10 +50,18 @@ class Request:
         return self
 
     def __next__(self):
-        item = None if self.cancelled else self.out.get()
+        return self.take(None if self.cancelled else self.out.get(), StopIteration)
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        return self.take(None if self.cancelled else await self.out.get(), StopAsyncIteration)
+
+    def take(self, item, done):
         if item is None:
             self.out.put(None)
-            raise StopIteration
+            raise done
         if isinstance(item, Exception):
             self.out.put(None)
             raise item
@@ -40,6 +69,12 @@ class Request:
 
     def close(self):
         self.cancelled = True
+        self.out.put(None)
+
+    def end(self, reason, item=None):
+        self.finish_reason = reason
+        metrics.requests.labels(reason).inc()
+        self.out.put(item)
 
     def pick(self, logits):
         return sample(logits, self.temperature, self.top_p).reshape(())
@@ -66,6 +101,8 @@ def shared_prefix(a, b):
 
 class BatchEngine:
     def __init__(self, weights, config, slots=8, max_len=2048, chunk=256, reuse=True, max_waiting=64):
+        if chunk < 1 or max_waiting < 1:
+            raise ValueError("chunk and max_waiting must be at least 1")
         self.weights = weights
         self.config = config
         self.max_len = max_len
@@ -73,7 +110,10 @@ class BatchEngine:
         self.reuse = reuse
         self.device = weights["model.norm.weight"].device
         self.slots = [None] * slots
-        self.waiting = queue.Queue(max_waiting)
+        self.waiting = deque()
+        self.max_waiting = max_waiting
+        self.changed = threading.Condition()
+        self.failed = None
 
         # the tokens whose keys and values each slot holds, kept after a request ends so others can reuse them
         self.tokens = [[] for _ in range(slots)]
@@ -121,30 +161,36 @@ class BatchEngine:
             return logits
         return replay
 
-    def submit(self, ids, max_tokens, temperature, top_p):
+    def submit(self, ids, max_tokens, temperature, top_p, out=None):
         if ids.shape[1] == 0:
             raise ValueError("the prompt is empty")
         if ids.shape[1] + max_tokens > self.max_len:
             raise ValueError(f"prompt plus max_tokens must fit in {self.max_len} tokens")
-        req = Request(ids[0].tolist(), max_tokens, temperature, top_p)
-        try:
-            self.waiting.put_nowait(req)
-        except queue.Full:
-            metrics.requests.labels("rejected").inc()
-            raise QueueFull(f"{self.waiting.maxsize} requests are already waiting") from None
-        self.report()
+        req = Request(ids[0].tolist(), max_tokens, temperature, top_p, out)
+        with self.changed:
+            if self.failed:
+                raise EngineStopped("the engine stopped after an error") from self.failed
+            self.drop_waiting()
+            if len(self.waiting) >= self.max_waiting:
+                metrics.requests.labels("rejected").inc()
+                raise QueueFull(f"{self.max_waiting} requests are already waiting")
+            self.waiting.append(req)
+            self.report()
+            self.changed.notify()
         return req
 
+    def drop_waiting(self):
+        for req in [r for r in self.waiting if r.cancelled]:
+            self.waiting.remove(req)
+            req.end("cancelled")
+
     def finish(self, slot, reason, item=None):
-        req = self.slots[slot]
-        req.finish_reason = reason
-        req.out.put(item)
-        self.slots[slot] = None
-        self.pos[slot] = self.parked
+        req, self.slots[slot] = self.slots[slot], None
+        self.report()
+        req.end(reason, item)
         self.clock += 1
         self.used[slot] = self.clock
-        metrics.requests.labels(reason).inc()
-        self.report()
+        self.pos[slot] = self.parked
 
     def advance(self, slot, token):
         req = self.slots[slot]
@@ -184,21 +230,28 @@ class BatchEngine:
         metrics.prompt_tokens.labels("computed").inc(len(prompt) - n)
         return slot
 
+    def idle(self):
+        """Sleeps until there is something to do."""
+        with self.changed:
+            while not self.waiting and not any(self.slots):
+                self.changed.wait()
+
     def admit(self):
-        while None in self.slots:
-            try:
-                req = self.waiting.get(block=not any(self.slots))
-            except queue.Empty:
-                break
-            if req.cancelled:
-                metrics.requests.labels("cancelled").inc()
-                continue
-            self.slots[self.claim(req.prompt)] = req
-        self.report()
+        for slot, req in enumerate(self.slots):
+            if req and req.cancelled:
+                self.finish(slot, "cancelled")
+        with self.changed:
+            self.drop_waiting()
+            while self.waiting and None in self.slots:
+                req = self.waiting[0]
+                self.slots[self.claim(req.prompt)] = req
+                self.waiting.popleft()
+            self.report()
 
     def report(self):
-        metrics.waiting.set(self.waiting.qsize())
-        metrics.running.set(sum(r is not None for r in self.slots))
+        with self.changed:
+            metrics.waiting.set(len(self.waiting))
+            metrics.running.set(sum(r is not None for r in self.slots))
 
     def prefilled(self, slot):
         return len(self.tokens[slot]) >= len(self.slots[slot].prompt)
@@ -210,8 +263,6 @@ class BatchEngine:
             return
         slot = min(slots, key=lambda s: self.slots[s].arrived)
         req = self.slots[slot]
-        if req.cancelled:
-            return self.finish(slot, "cancelled")
         try:
             start = len(self.tokens[slot])
             part = req.prompt[start:start + self.chunk]
@@ -238,9 +289,15 @@ class BatchEngine:
             logits = self.steps[next(b for b in self.sizes if b > active[-1])]()
             for s in active:
                 self.tokens[s].append(self.slots[s].last)
-            picks = torch.stack([self.slots[s].pick(logits[s]) for s in active]).tolist()
-            for s, token in zip(active, picks):
-                self.advance(s, token)
+            picks = {}
+            for s in active:
+                try:
+                    picks[s] = self.slots[s].pick(logits[s])
+                except Exception as e:
+                    self.finish(s, "error", e)
+            if picks:
+                for s, token in zip(picks, torch.stack(list(picks.values())).tolist()):
+                    self.advance(s, token)
         except Exception as e:
             for s in active:
                 if self.slots[s] is not None:
@@ -248,7 +305,22 @@ class BatchEngine:
 
     @torch.no_grad()
     def loop(self):
-        while True:
-            self.admit()
-            self.prefill()
-            self.decode()
+        try:
+            while True:
+                self.idle()
+                self.admit()
+                self.prefill()
+                self.decode()
+        except Exception as e:
+            self.stop(e)
+
+    def stop(self, error):
+        """Nothing can run after this, so nobody may be left waiting."""
+        with self.changed:
+            self.failed = error
+            left = [r for r in (*self.slots, *self.waiting) if r]
+            self.slots = [None] * len(self.slots)
+            self.waiting.clear()
+            self.report()
+        for req in left:
+            req.end("error", error)

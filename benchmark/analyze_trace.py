@@ -40,7 +40,8 @@ def projection_table(all_steps):
     times = {}
     for step in all_steps:
         gemvs = [k for k in step if "int8_gemv" in k[2]]
-        assert len(gemvs) % len(shapes) == 1, f"expected {len(shapes)} per layer + 1, got {len(gemvs)}"
+        expected = len(shapes) * ModelConfig.from_json("model/config.json").num_hidden_layers + 1
+        assert len(gemvs) == expected, f"expected {expected} INT8 kernels per step, got {len(gemvs)}"
         for i, k in enumerate(gemvs[:-1]):
             times.setdefault(shapes[i % len(shapes)], []).append(k[1])
         times.setdefault(("output", 151936, 896), []).append(gemvs[-1][1])

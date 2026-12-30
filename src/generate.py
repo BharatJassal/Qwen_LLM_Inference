@@ -5,7 +5,7 @@ from src.layers import rope_tables
 @torch.no_grad()
 def greedy(token_ids, weights, config, max_new_tokens):
     for _ in range(max_new_tokens):
-        logits, _ = forward(token_ids, weights, config)
+        logits, _ = forward(token_ids, weights, config, last_only=True)
         next_token_logits = logits[0, -1, :]
         next_token = torch.argmax(next_token_logits)
         if next_token.item() in config.eos_token_ids:
@@ -18,7 +18,7 @@ def greedy(token_ids, weights, config, max_new_tokens):
 def greedy_cached(token_ids, weights, config, max_new_tokens):
     generated = []
 
-    logits, cache = forward(token_ids, weights, config)
+    logits, cache = forward(token_ids, weights, config, last_only=True)
     next_token = torch.argmax(logits[0, -1, :])
 
     for _ in range(max_new_tokens):
@@ -34,22 +34,18 @@ def greedy_cached(token_ids, weights, config, max_new_tokens):
 
 @torch.no_grad()
 def sample(logits, temperature, top_p):
-    if temperature <= 0:
+    # dividing by almost zero overflows, and the result is greedy anyway
+    if temperature < 1e-5:
         return torch.argmax(logits)
-    
-    logits = logits / temperature
-    probs = torch.softmax(logits, dim=-1)
-    sorted_probs, sorted_indices = torch.sort(probs, descending=True)
-    cum_sum = torch.cumsum(sorted_probs, dim=-1)
 
-    remove = cum_sum > top_p
-    remove[..., 1:] = remove[..., :-1].clone()
-    remove[..., 0] = False
-    sorted_probs[remove] = 0
-    sorted_probs = sorted_probs / sorted_probs.sum()
-
-    choice = torch.multinomial(sorted_probs, num_samples=1)
-    return sorted_indices[choice]
+    probs = torch.softmax(logits / temperature, dim=-1)
+    if top_p < 1:
+        sorted_probs, order = torch.sort(probs, descending=True)
+        # a token goes when the ones before it already reach top_p, the first always stays
+        remove = torch.cumsum(sorted_probs, dim=-1) - sorted_probs >= top_p
+        remove[0] = False
+        probs = probs.scatter(0, order, sorted_probs.masked_fill(remove, 0))
+    return torch.multinomial(probs, num_samples=1)
 
 @torch.no_grad()
 def generate_sample(token_ids, weights, config, max_new_tokens, temperature, top_p):
@@ -64,7 +60,7 @@ def stream_sample(token_ids, weights, config, max_new_tokens, temperature, top_p
                                 lambda logits: sample(logits, temperature, top_p))
         return
 
-    logits, cache = forward(token_ids, weights, config)
+    logits, cache = forward(token_ids, weights, config, last_only=True)
     next_token = sample(logits[0, -1, :], temperature, top_p)
 
     for _ in range(max_new_tokens):
@@ -86,11 +82,13 @@ def greedy_graph(token_ids, weights, config, max_new_tokens):
 
 @torch.no_grad()
 def stream_graph(token_ids, weights, config, max_new_tokens, pick):
+    if max_new_tokens <= 0:
+        return
     device = token_ids.device
     prompt_len = token_ids.shape[1]
     max_len = prompt_len + max_new_tokens + 1
 
-    logits, cache = forward(token_ids, weights, config)
+    logits, cache = forward(token_ids, weights, config, last_only=True)
     shape = (config.num_hidden_layers, 1, config.num_key_value_heads, max_len, config.head_dim)
     k_cache = torch.zeros(shape, device=device)
     v_cache = torch.zeros(shape, device=device)
@@ -101,6 +99,8 @@ def stream_graph(token_ids, weights, config, max_new_tokens, pick):
     positions = torch.arange(max_len, device=device)
 
     tok = pick(logits[0, -1, :]).view(1, 1).clone()
+    # the reply can be long, so let go of the prompt pass
+    del logits, cache
     pos = torch.tensor([prompt_len], device=device)
 
     def step():

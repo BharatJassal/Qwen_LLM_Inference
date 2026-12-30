@@ -31,7 +31,7 @@ def timed(fn):
 def llama_cpp(bench_exe, gguf):
     out = subprocess.run([bench_exe, "-m", gguf, "-ngl", "99", "-p", "0", "-n", str(NEW_TOKENS),
                           "-r", str(RUNS), "-fa", "1", "-o", "json"], capture_output=True, text=True, check=True)
-    return json.loads(out.stdout)[0]["avg_ts"]
+    return statistics.median(json.loads(out.stdout)[0]["samples_ts"])
 
 
 def chart(results, out):

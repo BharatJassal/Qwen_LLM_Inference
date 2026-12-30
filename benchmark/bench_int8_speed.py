@@ -5,7 +5,7 @@ from src.config import ModelConfig
 from src.generate import greedy_cached, greedy_graph
 from src.quantize import quantize_model
 
-device = "cuda" if torch.cuda.is_available() else "cpu"
+device = "cuda"
 tok = AutoTokenizer.from_pretrained("model")
 cfg = ModelConfig.from_json("model/config.json")
 fp32 = load_weights("model/model.safetensors", device)

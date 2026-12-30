@@ -1,3 +1,4 @@
+import time
 import torch
 from torch.profiler import profile, ProfilerActivity
 from torch.autograd import DeviceType
@@ -17,6 +18,10 @@ ids = tok(text, return_tensors="pt").input_ids.to("cuda")
 
 greedy_cached(ids, weights, cfg, max_new_tokens=5)
 torch.cuda.synchronize()
+start = time.time()
+greedy_cached(ids, weights, cfg, max_new_tokens=N)
+torch.cuda.synchronize()
+real_ms = (time.time() - start) * 1000
 
 with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
     out = greedy_cached(ids, weights, cfg, max_new_tokens=N)
@@ -29,5 +34,5 @@ n = out.shape[1] - ids.shape[1]
 print(prof.key_averages().table(sort_by="self_cuda_time_total", row_limit=12))
 print(f"GPU operations per token: {len(gpu_events) / n:.0f}")
 print(f"GPU busy time per token:  {gpu_ms / n:.2f} ms")
-print(f"Real time per token:      {1000 / 49.2:.2f} ms (from your benchmark)")
+print(f"Real time per token:      {real_ms / n:.2f} ms (without the profiler)")
 prof.export_chrome_trace("trace.json")

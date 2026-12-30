@@ -55,7 +55,7 @@ class SpeculativeDecoder:
     def prefill(self, ids, max_new_tokens):
         n, device = ids.shape[1], ids.device
         max_len = n + max_new_tokens + self.widths[-1]
-        logits, cache = forward(ids, self.weights, self.config)
+        logits, cache = forward(ids, self.weights, self.config, last_only=True)
 
         shape = (self.config.num_hidden_layers, 1, self.config.num_key_value_heads, max_len, self.config.head_dim)
         self.k_cache, self.v_cache = torch.zeros(shape, device=device), torch.zeros(shape, device=device)

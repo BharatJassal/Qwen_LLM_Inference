@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import itertools
 import math
 import time
 import httpx
@@ -12,6 +13,7 @@ PROMPTS = [
     "What is the capital of France?",
     "Describe a sunset in detail.",
 ]
+NUMBERS = itertools.count(1)
 
 
 def percentile(values, p):
@@ -25,7 +27,8 @@ class LoadTest:
         self.max_tokens = max_tokens
 
     async def send(self, i):
-        body = {"prompt": PROMPTS[i % len(PROMPTS)], "max_tokens": self.max_tokens, "temperature": 0}
+        # the number keeps the prefix cache from answering repeated prompts
+        body = {"prompt": f"{next(NUMBERS)}. {PROMPTS[i % len(PROMPTS)]}", "max_tokens": self.max_tokens, "temperature": 0}
         start = time.perf_counter()
         first = None
         async with self.client.stream("POST", "/generate/stream", json=body) as r:

@@ -24,7 +24,7 @@ On a GTX 1080 Ti it decodes **285 tok/s with INT8 weights, 1.4x llama.cpp and 4x
 flowchart TB
     W["safetensors weights"] --> L["merge projections<br/>INT8, one scale per row"]
     U["chat UI"] -- "HTTP, streamed tokens" --> A["FastAPI app"]
-    A --> E["BatchEngine<br/>8 KV cache slots"]
+    A --> E["BatchEngine<br/>paged KV cache"]
     L --> E
     E -- "new request" --> P["prefill<br/>in chunks, shared prefixes reused"]
     E -- "every step:<br/>one CUDA graph replay" --> layer
@@ -62,7 +62,7 @@ flowchart TB
 
 ## How it got fast
 
-GTX 1080 Ti (484 GB/s), Windows 11, PyTorch cu126, CUDA 12.6. 300 generated tokens, one request. Rows are from different sessions and can differ from the chart by a few percent. Raw runs in [`benchmark/RESULTS.md`](benchmark/RESULTS.md). Every speed here was measured before the attention kernel, speculative decoding, chunked prefill and the prefix cache, which have no GPU numbers yet.
+GTX 1080 Ti (484 GB/s), Windows 11, PyTorch cu126, CUDA 12.6. 300 generated tokens, one request. Rows are from different sessions and can differ from the chart by a few percent. Raw runs in [`benchmark/RESULTS.md`](benchmark/RESULTS.md). Every speed here was measured before the attention kernel, speculative decoding, chunked prefill, the prefix cache and the paged KV cache, which have no GPU numbers yet.
 
 | Step | tok/s |
 |---|---|
@@ -248,14 +248,18 @@ Both changes are under 0.2%, too small to say either one is more accurate.
 
 A FastAPI app streams tokens to a browser chat UI. Requests go through [`BatchEngine`](src/batching.py), with INT8 weights when the kernels build and FP32 otherwise.
 
-- A background thread owns the GPU. Each request gets a slot in a preallocated KV cache (8 slots, 2048 tokens each), is prefilled in chunks between decode steps so a long prompt doesn't stall the others, then joins the batch. Finished or disconnected requests free their slot before the next step.
-- A finished slot keeps its keys and values. A new prompt that starts the same way (the next turn of a chat, a shared document) copies them and only computes the rest.
-- Each step is one CUDA graph replay of the same batched `decode_step` as the single-request path, captured at startup for 1, 2, 4 and 8 requests.
+- A background thread owns the GPU. Each request is prefilled in chunks between decode steps so a long prompt doesn't stall the others, then joins the batch. Finished or disconnected requests make room before the next step.
+- The KV cache is split into [pages of 64 tokens](src/paging.py). A request holds pages for its prompt and gets another when its reply fills the last one, so asking for a long reply costs nothing until it is written. The server runs up to 32 requests in the 16,384 tokens (403 MB) that used to be 8 fixed slots of 2048.
+- When the pages run out, the cache of finished requests goes first. After that the newest request is paused: its keys and values move to CPU memory bit for bit and come back when there is room, so nothing is recomputed. The oldest request is never paused, so there is always one that finishes.
+- Finished requests keep their pages until someone needs them. A new prompt that starts the same way (the next turn of a chat, a shared document) shares the full pages, copies the last partial one and only computes the rest.
+- The INT8 kernel takes at most 8 rows, so with more than 8 requests each round is several steps of up to 8. More requests make progress at once, but each one gets its tokens more slowly.
+- `MAX_RUNNING` (32) and `CACHE_TOKENS` (16384) set the limits. **Paging has no GPU numbers yet**, the steps to get them are in [`RESULTS.md`](benchmark/RESULTS.md).
+- Each step is one CUDA graph replay of the same batched `decode_step` as the single-request path, captured at startup for 1, 2, 4 and 8 rows.
 - Each request keeps its own temperature and top-p.
 - `/v1/chat/completions` works with the OpenAI client. Options it doesn't support, like `stop` or `tools`, are errors. When 64 requests are already waiting, new ones get a 429.
 - `/metrics` exports time to first token, token gaps, queue depth and prefix cache hits. `docker compose up` in [`monitoring`](monitoring) starts the engine with Prometheus and a Grafana dashboard on port 3000.
 
-Combined throughput, 100 greedy tokens per request, median of 3 ([`bench_batching`](benchmark/bench_batching.py)):
+Combined throughput before paging, 100 greedy tokens per request, median of 3 ([`bench_batching`](benchmark/bench_batching.py)):
 
 | Weights | Requests | One at a time (tok/s) | Batched (tok/s) | Speedup |
 |---|---|---|---|---|

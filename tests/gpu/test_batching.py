@@ -1,6 +1,7 @@
 import time
 from concurrent.futures import ThreadPoolExecutor
 import pytest
+from src import metrics
 from src.batching import BatchEngine
 from tests.base import Prompts
 
@@ -14,9 +15,9 @@ class TestBatchEngine:
 
     def wait_until_idle(self, engine, timeout=5):
         deadline = time.time() + timeout
-        while any(engine.slots) and time.time() < deadline:
+        while engine.running and time.time() < deadline:
             time.sleep(0.05)
-        return not any(engine.slots)
+        return not engine.running
 
     def test_more_requests_than_slots_match_running_alone(self, engine, model, chat_ids):
         ids = [chat_ids(p) for p in Prompts.ALL]
@@ -25,6 +26,16 @@ class TestBatchEngine:
             replies = list(pool.map(lambda x: list(engine.submit(x, 80, 0.0, 1.0)), ids))
         for prompt, x, reply in zip(Prompts.ALL, ids, replies):
             assert reply == model.reply(x, 80), prompt
+
+    def test_requests_paused_for_memory_match_running_alone(self, model, chat_ids):
+        ids = [chat_ids(p) for p in Prompts.ALL * 2]
+        engine = BatchEngine(model.weights, model.cfg, slots=len(ids), max_len=512, cache_tokens=1024, reuse=False)
+        before = metrics.pauses._value.get()
+        with ThreadPoolExecutor(len(ids)) as pool:
+            replies = list(pool.map(lambda x: list(engine.submit(x, 200, 0.0, 1.0)), ids))
+        assert metrics.pauses._value.get() > before
+        for x, reply in zip(ids, replies):
+            assert reply == model.reply(x, 200)
 
     def test_request_that_cannot_fit_is_rejected(self, engine, chat_ids):
         with pytest.raises(ValueError):

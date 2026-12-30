@@ -1,8 +1,11 @@
+import random
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import pytest
 import torch
-from src import batching
+from src import batching, metrics
 from src.batching import BatchEngine, EngineStopped, QueueFull, Request, shared_prefix
+from src.paging import PAGE
 
 
 class SteppedEngine(BatchEngine):
@@ -102,7 +105,7 @@ class TestChunkedPrefill:
         assert quick.finish_reason == "length"
         newer = engine.submit(random_prompt(16, seed=2), 5, 0.0, 1.0)
         engine.admit()
-        assert engine.slots.index(newer) < engine.slots.index(older)
+        assert engine.running == [older, newer]
         engine.tick(3)
         assert older.count > 0 and newer.count == 0
 
@@ -111,7 +114,7 @@ class TestPrefixCache:
     def reused(self, engine, prompt):
         req = engine.submit(prompt, 4, 0.0, 1.0)
         engine.admit()
-        n = len(engine.tokens[engine.slots.index(req)])
+        n = len(req.held.tokens)
         while req.finish_reason is None:
             engine.tick()
         return n
@@ -144,9 +147,10 @@ class TestPrefixCache:
             assert engine.run(prompt) == no_eos.reply(prompt, 4)
 
     def test_the_oldest_chat_is_forgotten_first(self, make):
-        engine = make(slots=2)
+        # three pages: a, b, and a copy of a for its second turn
+        engine = make(max_len=64, cache_tokens=192)
         a, b, c = (random_prompt(20, seed=s) for s in range(3))
-        assert [self.reused(engine, p) for p in (a, b, a, c, a)] == [0, 0, 19, 0, 19]
+        assert [self.reused(engine, p) for p in (a, b, a, c, a, b)] == [0, 0, 19, 0, 19, 0]
 
     def test_can_be_turned_off(self, make):
         engine, prompt = make(reuse=False), random_prompt(20)
@@ -176,10 +180,10 @@ class TestLimits:
         engine = make(chunk=8)
         req = engine.submit(random_prompt(20), 50, 0.0, 1.0)
         engine.tick(ticks)
-        assert any(engine.slots)
+        assert engine.running
         req.close()
         engine.tick()
-        assert not any(engine.slots)
+        assert not engine.running
         assert req.finish_reason == "cancelled"
 
     def test_a_failed_step_reaches_the_client_and_the_engine_recovers(self, make, no_eos, monkeypatch):
@@ -268,7 +272,7 @@ class TestLeaving:
         waiting.close()
         engine.tick(8)
         assert running.finish_reason == after.finish_reason == "length"
-        assert waiting.count == 0 and engine.tokens[0][:5] == after.prompt
+        assert waiting.count == 0 and engine.finished[-1].tokens[:5] == after.prompt
 
     def test_while_another_prompt_is_loading(self, make):
         engine = make(chunk=1)
@@ -285,3 +289,111 @@ class TestLeaving:
             reader = pool.submit(list, req)
             req.close()
             assert reader.result(timeout=5) == []
+
+
+class TestSharedMemory:
+    def settle(self, engine, reqs, ticks=2000):
+        for _ in range(ticks):
+            if all(r.finish_reason for r in reqs):
+                return
+            engine.tick()
+            self.check(engine)
+        raise AssertionError("some requests never finished")
+
+    def check(self, engine):
+        """Every page is free or counted once per holder, and only full pages are shared."""
+        holders = [r.held for r in (*engine.running, *engine.paused)] + engine.finished
+        users = Counter(p for held in holders for p in held.pages)
+        assert users == {p: n for p, n in enumerate(engine.cache.users) if n}
+        assert sorted([*users, *engine.cache.free]) == list(range(1, engine.cache.count + 1))
+        for held in holders:
+            assert all(users[p] == 1 for p in held.pages[len(held.tokens) // PAGE:])
+
+    def test_short_requests_fit_where_only_two_full_ones_would(self, make, no_eos):
+        engine = make(slots=8, max_len=512, cache_tokens=1024)
+        prompts = [random_prompt(20, seed=s) for s in range(8)]
+        reqs = [engine.submit(p, 40, 0.0, 1.0) for p in prompts]
+        engine.tick(12)
+        assert len(engine.running) == 8
+        self.settle(engine, reqs)
+        assert [list(r) for r in reqs] == [no_eos.reply(p, 40) for p in prompts]
+
+    def test_asking_for_a_long_reply_takes_no_memory_until_it_is_written(self, make):
+        engine = make(max_len=512, cache_tokens=512)
+        for s in range(4):
+            engine.submit(random_prompt(20, seed=s), 492, 0.0, 1.0)
+        engine.tick(8)
+        assert len(engine.running) == 4
+
+    @pytest.mark.parametrize("reuse", [True, False])
+    @pytest.mark.parametrize("width", [1, 3, 8])
+    def test_replies_stay_the_same_when_memory_runs_out(self, tiny, reuse, width):
+        model = tiny.with_eos()
+        engine = SteppedEngine(model.weights, model.cfg, slots=6, max_len=256, chunk=50, cache_tokens=320,
+                               reuse=reuse, width=width)
+        shared = random_prompt(100, seed=50)
+        prompts = [torch.cat([shared[:, :20 * i], random_prompt(10 + i, seed=i)], dim=1) for i in range(6)]
+        before = metrics.pauses._value.get()
+        reqs = [engine.submit(p, 90, 0.0, 1.0) for p in prompts]
+        self.settle(engine, reqs)
+        assert metrics.pauses._value.get() > before
+        assert [list(r) for r in reqs] == [model.reply(p, 90) for p in prompts]
+
+    def test_random_traffic_never_leaks_or_hangs(self, make, no_eos):
+        rng = random.Random(0)
+        engine = make(slots=5, max_len=192, cache_tokens=256, chunk=40)
+        stems = [random_prompt(150, seed=s) for s in range(3)]
+        kept, left = [], []
+        for i in range(60):
+            prompt = torch.cat([rng.choice(stems)[:, :rng.randint(0, 130)], random_prompt(rng.randint(1, 10), seed=i)], dim=1)
+            req = engine.submit(prompt, rng.randint(1, 50), 0.0, 1.0)
+            (left if rng.random() < 0.2 else kept).append((prompt, req))
+            for _ in range(rng.randint(0, 12)):
+                engine.tick()
+                self.check(engine)
+            if left and rng.random() < 0.5:
+                rng.choice(left)[1].close()
+        for _, req in left:
+            req.close()
+        self.settle(engine, [r for _, r in kept + left])
+        for prompt, req in kept:
+            assert list(req) == no_eos.reply(prompt, req.max_tokens)
+
+    def test_the_oldest_request_is_never_paused(self, make):
+        engine = make(slots=2, max_len=256, cache_tokens=256)
+        old, new = (engine.submit(random_prompt(60, seed=s), 190, 0.0, 1.0) for s in range(2))
+        while not engine.paused:
+            engine.tick()
+        assert (engine.running, engine.paused) == ([old], [new])
+        late = engine.submit(random_prompt(5, seed=2), 5, 0.0, 1.0)
+        engine.tick(3)
+        # nobody overtakes a paused request
+        assert late.count == 0
+        self.settle(engine, [old, new, late])
+
+    def test_leaving_while_paused(self, make):
+        engine = make(slots=2, max_len=256, cache_tokens=256)
+        old, new = (engine.submit(random_prompt(60, seed=s), 190, 0.0, 1.0) for s in range(2))
+        while not engine.paused:
+            engine.tick()
+        new.close()
+        engine.tick()
+        assert new.finish_reason == "cancelled" and new.saved is None
+        self.settle(engine, [old])
+
+    def test_two_requests_with_the_same_start_share_its_pages(self, make, no_eos):
+        engine = make(slots=2, max_len=256, chunk=256)
+        start = random_prompt(150)
+        prompts = [torch.cat([start, random_prompt(5, seed=s)], dim=1) for s in (1, 2)]
+        reqs = [engine.submit(prompts[0], 20, 0.0, 1.0)]
+        engine.tick()
+        reqs.append(engine.submit(prompts[1], 20, 0.0, 1.0))
+        engine.tick()
+        a, b = (r.held.pages for r in reqs)
+        assert a[:2] == b[:2] and not set(a[2:]) & set(b[2:])
+        self.settle(engine, reqs)
+        assert [list(r) for r in reqs] == [no_eos.reply(p, 20) for p in prompts]
+
+    def test_the_cache_must_hold_the_longest_request(self, make):
+        with pytest.raises(ValueError):
+            make(max_len=128, cache_tokens=64)

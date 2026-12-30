@@ -31,7 +31,9 @@ cfg = ModelConfig.from_json(f"{MODEL_DIR}/config.json")
 engine = BatchEngine(weights, cfg, max_len=MAX_LEN,
                      chunk=int(os.environ.get("PREFILL_CHUNK", 256 if device == "cuda" else 32)),
                      reuse=os.environ.get("PREFIX_CACHE", "1").lower() not in ("0", "false"),
-                     max_waiting=int(os.environ.get("MAX_WAITING", 64)))
+                     max_waiting=int(os.environ.get("MAX_WAITING", 64)),
+                     slots=int(os.environ.get("MAX_RUNNING", 32)),
+                     cache_tokens=int(os.environ.get("CACHE_TOKENS", 8 * MAX_LEN)))
 print(f"Model loaded on {device}, {'INT8' if use_int8 else 'FP32'} weights.")
 app = FastAPI()
 

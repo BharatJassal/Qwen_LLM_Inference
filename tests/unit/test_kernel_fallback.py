@@ -3,6 +3,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 from src import kernels, layers
+from src.batching import BatchEngine
 from src.model import decode_step
 from src.quantize import dequantize_weight
 from tests.base import max_error
@@ -80,11 +81,13 @@ class FakeKernels:
         gate, up = gate_up.chunk(2, dim=-1)
         return F.silu(gate) * up
 
-    def attention(self, qkv, k_cache, v_cache, pos, threads):
+    def attention(self, qkv, k_cache, v_cache, pos, threads, table=None):
         self.calls.add("attention")
         slots, kv, length, dim = k_cache.shape
+        if table is not None:
+            slots, length = len(table), table.shape[1] * length
         plain = layers.rows_and_mask(pos, torch.arange(length), slots)
-        return layers.cached_attention(qkv, k_cache, v_cache, pos, qkv.shape[-1] // dim - 2 * kv, plain)
+        return layers.cached_attention(qkv, k_cache, v_cache, pos, qkv.shape[-1] // dim - 2 * kv, plain, table)
 
 
 class TestKernelWiring:
@@ -111,6 +114,15 @@ class TestKernelWiring:
         fused = self.step(tiny_int8)
         assert ext.calls == {"int8_gemv", "rmsnorm", "rope_", "silu_mul", "attention"}
         assert all(max_error(a, b) < 1e-4 for a, b in zip(fused, plain))
+
+    def test_the_batch_engine_through_the_kernels(self, tiny_int8, ext, monkeypatch):
+        monkeypatch.setattr(layers, "use_kernels", lambda x: True)
+        model = tiny_int8.with_eos()
+        prompts = [torch.randint(0, 256, (1, n)) for n in (5, 70, 130)]
+        engine = BatchEngine(model.weights, model.cfg, slots=3, max_len=256)
+        replies = [engine.submit(p, 70, 0.0, 1.0) for p in prompts]
+        assert [list(r) for r in replies] == [model.reply(p, 70) for p in prompts]
+        assert "attention" in ext.calls
 
     @pytest.mark.parametrize("on_gpu, switch, built, used", [
         (True, True, True, True), (False, True, True, False), (True, False, True, False), (True, True, False, False),

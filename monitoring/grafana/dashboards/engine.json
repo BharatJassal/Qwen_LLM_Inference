@@ -198,6 +198,11 @@
           "refId": "B",
           "expr": "qwen_requests_waiting",
           "legendFormat": "waiting"
+        },
+        {
+          "refId": "C",
+          "expr": "qwen_requests_paused",
+          "legendFormat": "paused"
         }
       ]
     },

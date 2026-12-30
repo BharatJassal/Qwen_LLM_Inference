@@ -11,12 +11,12 @@ import torch
 import torch.nn.functional as F
 from huggingface_hub import hf_hub_download
 from transformers import AutoTokenizer
+from benchmark.export_gguf import GGUFExport
 from src.config import ModelConfig
 from src.loader import load_weights
 from src.model import forward
 from src.quantize import memory, quantize_model
 
-GGUF_REPO = "Qwen/Qwen2.5-0.5B-Instruct-GGUF"
 MB = 1024 ** 2
 
 
@@ -44,11 +44,25 @@ class Engine:
 
 
 class LlamaCpp:
-    def __init__(self, exe, window):
-        self.exe = shutil.which(exe)
+    def __init__(self, folder, window, gpu_layers):
         self.window = window
-        if self.exe is None:
-            sys.exit(f"{exe} not found. On a Mac: brew install llama.cpp. Otherwise pass its path with --llama")
+        self.gpu_layers = gpu_layers
+        self.scorer, self.quantizer = (self.find(folder, name) for name in ("llama-perplexity", "llama-quantize"))
+
+    @staticmethod
+    def find(folder, name):
+        exe = shutil.which(name, path=folder)
+        if exe is None:
+            sys.exit(f"{name} not found. On a Mac: brew install llama.cpp. Otherwise pass its folder with --llama")
+        return exe
+
+    def files(self, model_dir):
+        full, q8 = (Path(model_dir) / f"{kind}.gguf" for kind in ("fp16", "q8_0"))
+        if not full.exists():
+            GGUFExport(model_dir).write(full)
+        if not q8.exists():
+            subprocess.run([self.quantizer, str(full), str(q8), "Q8_0"], check=True, capture_output=True)
+        return full, q8
 
     @staticmethod
     def parse(output):
@@ -61,8 +75,8 @@ class LlamaCpp:
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "text.txt"
             path.write_bytes(text.encode("utf-8"))
-            run = subprocess.run([self.exe, "-m", str(gguf), "-f", str(path), "-c", str(self.window), "-b",
-                                  str(self.window), "--chunks", str(windows), "-ngl", "99"],
+            run = subprocess.run([self.scorer, "-m", str(gguf), "-f", str(path), "-c", str(self.window), "-b",
+                                  str(self.window), "--chunks", str(windows), "-ngl", str(self.gpu_layers)],
                                  capture_output=True, text=True, encoding="utf-8", errors="replace")
         return self.parse(run.stdout + run.stderr)
 
@@ -85,24 +99,26 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--windows", type=int, default=100)
     parser.add_argument("--window", type=int, default=512)
-    parser.add_argument("--llama", default="llama-perplexity")
+    parser.add_argument("--llama", help="folder with the llama.cpp programs, found on the PATH by default")
+    parser.add_argument("--gpu-layers", type=int, default=99, help="0 keeps llama.cpp on the CPU")
     parser.add_argument("--model", default="model")
     parser.add_argument("--text", help="text file to score, WikiText 2 by default")
-    parser.add_argument("--gguf", nargs=2, metavar=("FULL", "Q8"), help="local gguf files, downloaded by default")
     args = parser.parse_args()
 
-    llama = LlamaCpp(args.llama, args.window)
+    llama = LlamaCpp(args.llama, args.window, args.gpu_layers)
+    files = llama.files(args.model)
     text = Path(args.text).read_text(encoding="utf-8") if args.text else wikitext()
-    files = args.gguf or [hf_hub_download(GGUF_REPO, f"qwen2.5-0.5b-instruct-{kind}.gguf") for kind in ("fp16", "q8_0")]
     ids = AutoTokenizer.from_pretrained(args.model)(text, return_tensors="pt").input_ids[0]
     windows = min(args.windows, len(ids) // args.window)
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     cfg = ModelConfig.from_json(f"{args.model}/config.json")
-    fp32 = load_weights(f"{args.model}/model.safetensors", device)
+    weights = load_weights(f"{args.model}/model.safetensors", device)
     rows, full = [], None
-    for name, weights in (("This engine, FP32", fp32), ("This engine, INT8", quantize_model(fp32))):
+    for name in ("This engine, FP32", "This engine, INT8"):
         print(name, file=sys.stderr)
+        if full:
+            weights = quantize_model(weights)
         ppl = Engine(weights, cfg, args.window).perplexity(ids.to(device), windows)
         rows.append((name, memory(weights)[0], ppl, full))
         full = full or ppl

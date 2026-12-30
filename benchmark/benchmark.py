@@ -2,10 +2,9 @@ import torch
 import time
 from transformers import AutoTokenizer
 from src.loader import load_weights
-from src.config import ModelConfig
+from src.config import MODEL_DIR, ModelConfig
 from src.generate import greedy, greedy_cached
 
-MODEL_DIR = "model"
 LENGTHS = [30, 150, 300]
 PROMPT = "Write a story about the ocean."
 RUN_NAIVE = True
@@ -28,8 +27,8 @@ def time_generation(fn, ids, weights, config, n):
 def main():
     device = "cuda" if torch.cuda.is_available() else "cpu"
     tok = AutoTokenizer.from_pretrained(MODEL_DIR)
-    weights = load_weights("model/model.safetensors", device=device)
-    cfg = ModelConfig.from_json("model/config.json")
+    weights = load_weights(MODEL_DIR, device=device)
+    cfg = ModelConfig.from_json(f"{MODEL_DIR}/config.json")
     ids = build_ids(tok, device)
 
     greedy_cached(ids, weights, cfg, max_new_tokens=5)

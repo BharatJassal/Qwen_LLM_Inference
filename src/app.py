@@ -12,21 +12,17 @@ import torch
 from transformers import AutoTokenizer
 from src import kernels
 from src.batching import AsyncQueue, BatchEngine, EngineStopped, QueueFull
-from src.config import ModelConfig
+from src.config import MODEL_DIR, ModelConfig
 from src.detokenize import TextStream
 from src.loader import load_weights
 from src.openai_api import ChatRequest, Text, chat_chunks, chat_response, model_list
-from src.quantize import quantize_model
 
-MODEL_DIR = "model"
 MAX_LEN = 2048
 device = "cuda" if torch.cuda.is_available() else "cpu"
 tok = AutoTokenizer.from_pretrained(MODEL_DIR)
-weights = load_weights(f"{MODEL_DIR}/model.safetensors", device)
 # without the kernel INT8 is slower than FP32
 use_int8 = kernels.available()
-if use_int8:
-    weights = quantize_model(weights)
+weights = load_weights(MODEL_DIR, device, quantize=use_int8)
 cfg = ModelConfig.from_json(f"{MODEL_DIR}/config.json")
 engine = BatchEngine(weights, cfg, max_len=MAX_LEN,
                      chunk=int(os.environ.get("PREFILL_CHUNK", 256 if device == "cuda" else 32)),

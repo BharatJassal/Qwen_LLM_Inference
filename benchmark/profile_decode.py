@@ -4,13 +4,13 @@ from torch.profiler import profile, ProfilerActivity
 from torch.autograd import DeviceType
 from transformers import AutoTokenizer
 from src.loader import load_weights
-from src.config import ModelConfig
+from src.config import MODEL_DIR, ModelConfig
 from src.generate import greedy_cached
 
 N = 20
-tok = AutoTokenizer.from_pretrained("model")
-cfg = ModelConfig.from_json("model/config.json")
-weights = load_weights("model/model.safetensors", "cuda")
+tok = AutoTokenizer.from_pretrained(MODEL_DIR)
+cfg = ModelConfig.from_json(f"{MODEL_DIR}/config.json")
+weights = load_weights(MODEL_DIR, "cuda")
 
 msgs = [{"role": "user", "content": "Write a story about the ocean."}]
 text = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)

@@ -1,8 +1,8 @@
 # Qwen LLM Inference
 
-An inference engine for **Qwen2.5-0.5B-Instruct** written from scratch: it loads the raw `safetensors` weights and runs the model in PyTorch plus custom CUDA kernels, without `transformers` in the model path. The output is checked against Hugging Face.
+An inference engine for **Qwen2.5 Instruct** models written from scratch: it loads the raw `safetensors` weights and runs the model in PyTorch plus custom CUDA kernels, without `transformers` in the model path. The output is checked against Hugging Face.
 
-On a GTX 1080 Ti it decodes **285 tok/s with INT8 weights, 1.4x llama.cpp and 4x Hugging Face transformers**, and serves concurrent requests with continuous batching at up to 521 tok/s combined.
+On a GTX 1080 Ti it decodes Qwen2.5-0.5B at **285 tok/s with INT8 weights, 1.4x llama.cpp and 4x Hugging Face transformers**, and serves concurrent requests with continuous batching at up to 521 tok/s combined.
 
 **[Watch it race llama.cpp and Hugging Face](https://bharatjassal.github.io/Qwen_LLM_Inference/)**
 
@@ -28,7 +28,7 @@ flowchart TB
     L --> E
     E -- "new request" --> P["prefill<br/>in chunks, shared prefixes reused"]
     E -- "every step:<br/>one CUDA graph replay" --> layer
-    subgraph layer["decode step, x24 layers"]
+    subgraph layer["decode step, x24 layers in 0.5B"]
         direction LR
         subgraph attn["attention block"]
             direction TB
@@ -43,7 +43,7 @@ flowchart TB
     layer --> OUT["INT8 GEMV output layer"] --> T["pick token, greedy or top-p<br/>feed it into the next step"]
 ```
 
-- **Grouped-query attention:** 2 KV heads, 14 query heads.
+- **Grouped-query attention:** 2 KV heads, 14 query heads in 0.5B.
 - **RoPE:** rotate-half, cos/sin tables precomputed from `rope_theta`, absolute positions during cached decoding.
 - **Qwen specifics:** biases on the q, k, v projections, and tied input/output embeddings.
 
@@ -198,7 +198,7 @@ Before merging, k and v launched only 16 blocks on 28 SMs, and q, k, v and o too
 - **Fused residual add + RMSNorm:** one block per row, warp-shuffle reduction, also writes `x + residual` for the next layer. The layer loop in [`model.py`](src/model.py) carries the sum and its normalized copy, so every residual add joins the next norm. One kernel instead of up to 8.
 - **Fused RoPE:** rotates q and k in place in the qkv output. `__fmul_rn`/`__fadd_rn` prevent FMA contraction, keeping it bit-identical to PyTorch.
 - **Fused SiLU x up** on the gate_up output.
-- **Fused attention** ([`attention.cu`](cuda/attention.cu)), added later: one kernel stores the new K/V, runs the softmax and reads only the filled part of the cache. Not in the numbers below.
+- **Fused attention** ([`attention_kernel.h`](cuda/attention_kernel.h)), added later: one kernel stores the new K/V, runs the softmax and reads only the filled part of the cache. It has a version for 64-wide heads (0.5B) and one for 128-wide heads (1.5B and up). Not in the numbers below.
 
 Each op in [`layers.py`](src/layers.py) falls back to PyTorch on CPU or a failed build. INT8 perplexity is unchanged to 4 decimals. Each stage via `bench_bandwidth`, three versions in alternating rounds, median of 3:
 
@@ -283,6 +283,30 @@ Serving INT8 (before the output layer was quantized): 1.22, 1.81 and 2.78 s p50 
 - **o and down** use only 112 blocks on 28 SMs (163 to 301 GB/s).
 - **The gap between steps** (~0.3 to 0.5 ms per token) from copying each picked token to the CPU with `.item()`.
 
+## Bigger models
+
+`python download_model.py 1.5B` saves to `models/Qwen2.5-1.5B-Instruct`. Set `MODEL_DIR` to that folder and the server, tests and single-request benchmarks use it. Weights split over several files are read through their index, and are quantized one matrix at a time, so the server never needs room for the FP32 model.
+
+| Model | Heads x size, KV heads | Weight files | Output layer | INT8 weights | Server KV cache (8 x 2048) |
+|---|---|---|---|---|---|
+| 0.5B | 14 x 64, 2 | one | shared with embedding | 0.5 GB | 0.4 GB |
+| 1.5B | 12 x 128, 2 | one | shared with embedding | 1.5 GB | 0.9 GB |
+| 3B | 16 x 128, 2 | split | shared with embedding | 3.1 GB | 1.2 GB |
+| 7B | 28 x 128, 4 | split | separate | 7.6 GB | 1.9 GB, tight on an 11 GB card |
+
+The sizes are calculated from the shapes. **None of the bigger models has run on a GPU yet**, and the real weights haven't been loaded. So far: tiny random models with their head layouts match Hugging Face on a CPU, the kernels compile with CUDA 12.6, and the attention kernel's source matches PyTorch when CPU threads play the CUDA threads ([`attention_host.cpp`](tests/host/attention_host.cpp)). To check 1.5B on a GPU:
+
+```powershell
+python download_model.py 1.5B
+$env:MODEL_DIR = "models/Qwen2.5-1.5B-Instruct"      # Linux: export MODEL_DIR=models/Qwen2.5-1.5B-Instruct
+python -m pytest tests/gpu tests/integration         # do this first, the speeds mean nothing if it fails
+python -m benchmark.bench_attention --out benchmark/attention-1.5B.svg
+python -m benchmark.bench_int8_speed
+python -m benchmark.bench_bandwidth
+hf download Qwen/Qwen2.5-1.5B-Instruct-GGUF qwen2.5-1.5b-instruct-q8_0.gguf --local-dir models
+python -m benchmark.bench_baselines path\to\llama-bench.exe models\qwen2.5-1.5b-instruct-q8_0.gguf
+```
+
 ## Usage
 
 ```bash
@@ -295,6 +319,7 @@ pip install -r requirements.txt
 python download_model.py
 
 uvicorn src.app:app --port 8000    # chat UI at http://localhost:8000/ui
+# another size: python download_model.py 1.5B, then set MODEL_DIR (see Bigger models)
 # or: docker build -t qwen-inference . && docker run --gpus all -p 8000:8000 -v "${PWD}/model:/app/model" qwen-inference
 ```
 
@@ -302,7 +327,6 @@ uvicorn src.app:app --port 8000    # chat UI at http://localhost:8000/ui
 from transformers import AutoTokenizer
 from src.loader import load_weights
 from src.config import ModelConfig
-from src.quantize import quantize_model
 from src.generate import greedy_cached, greedy_graph
 
 tok = AutoTokenizer.from_pretrained("model")
@@ -312,14 +336,14 @@ text = tok.apply_chat_template([{"role": "user", "content": "How does a KV cache
 ids = tok(text, return_tensors="pt").input_ids
 
 # CPU
-out = greedy_cached(ids, load_weights("model/model.safetensors"), cfg, max_new_tokens=50)
+out = greedy_cached(ids, load_weights("model"), cfg, max_new_tokens=50)
 # NVIDIA GPU: INT8 weights and CUDA graph decoding
-weights = quantize_model(load_weights("model/model.safetensors", "cuda"))
+weights = load_weights("model", "cuda", quantize=True)
 out = greedy_graph(ids.to("cuda"), weights, cfg, max_new_tokens=50)
 print(tok.decode(out[0]))
 ```
 
-**CUDA kernels** (`cuda/bindings.cpp`, `int8_gemv_ext.cu`, `fused_ops.cu`, `attention.cu`) compile on first use and need the CUDA Toolkit 12.6, a C++ compiler and `ninja`. If the build fails, they fall back to PyTorch with a warning: INT8 dequantizes, fused ops use PyTorch, and the app serves FP32. On Windows, run from a VS developer shell:
+**CUDA kernels** (`cuda/bindings.cpp`, `int8_gemv_ext.cu`, `fused_ops.cu`, `attention.cu`, `attention_kernel.h`) compile on first use and need the CUDA Toolkit 12.6, a C++ compiler and `ninja`. If the build fails, they fall back to PyTorch with a warning: INT8 dequantizes, fused ops use PyTorch, and the app serves FP32. On Windows, run from a VS developer shell:
 
 ```powershell
 & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\2022\BuildTools\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
@@ -330,7 +354,7 @@ Run the tests with `pip install -r requirements-dev.txt` and `python -m pytest`.
 
 | Tests | Checks |
 |---|---|
-| `tests/unit` | each part on a tiny random model, no weights or GPU needed |
+| `tests/unit` | each part on a tiny random model, no weights or GPU needed. The attention kernel also runs on CPU threads if there is a C++20 compiler |
 | `tests/integration` | the real weights vs Hugging Face, cached vs uncached decoding, INT8 output, the app |
 | `tests/gpu` | the CUDA kernels, graph decoding and continuous batching vs plain PyTorch |
 

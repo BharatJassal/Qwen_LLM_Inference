@@ -1,10 +1,13 @@
 import json
 import time
 import uuid
+from pathlib import Path
 from typing import Annotated, Literal, Optional
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field
+from src.config import MODEL_DIR
 
-MODEL_NAME = "qwen2.5-0.5b-instruct"
+# download_model.py puts the 0.5B model in model/ and others in a folder with their own name
+MODEL_NAME = "qwen2.5-0.5b-instruct" if MODEL_DIR == "model" else Path(MODEL_DIR).name.lower()
 # far more than fits in the model, but small enough to tokenize quickly
 MAX_CHARS = 100_000
 

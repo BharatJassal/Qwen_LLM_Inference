@@ -1,16 +1,13 @@
-from pathlib import Path
 import pytest
 import torch
-from src.config import ModelConfig
-from src.loader import load_weights, merge_projections
+from src.config import MODEL_DIR, ModelConfig
+from src.loader import load_weights, merge_projections, weight_files
 from src.quantize import quantize_model
 from tests.base import ByteTokenizer, Model
 
-MODEL_DIR = Path("model")
-
 
 def pytest_collection_modifyitems(items):
-    has_weights = (MODEL_DIR / "model.safetensors").exists()
+    has_weights = all(f.exists() for f in weight_files(MODEL_DIR))
     for item in items:
         folder = item.path.parent.name
         if folder not in ("integration", "gpu"):
@@ -39,17 +36,16 @@ def tiny_cfg():
                        rope_theta=1000000.0, tie_word_embeddings=True, eos_token_ids=(257, 258))
 
 
-@pytest.fixture(scope="session")
-def tiny_hf(tiny_cfg):
+def hugging_face(cfg):
     from transformers import Qwen2Config, Qwen2ForCausalLM
     torch.manual_seed(0)
-    config = Qwen2Config(vocab_size=tiny_cfg.vocab_size, hidden_size=tiny_cfg.hidden_size,
-                         num_hidden_layers=tiny_cfg.num_hidden_layers,
-                         num_attention_heads=tiny_cfg.num_attention_heads,
-                         num_key_value_heads=tiny_cfg.num_key_value_heads,
-                         intermediate_size=tiny_cfg.intermediate_size, rms_norm_eps=tiny_cfg.rms_norm_eps,
-                         rope_parameters={"rope_type": "default", "rope_theta": tiny_cfg.rope_theta},
-                         tie_word_embeddings=True, initializer_range=0.2)
+    config = Qwen2Config(vocab_size=cfg.vocab_size, hidden_size=cfg.hidden_size,
+                         num_hidden_layers=cfg.num_hidden_layers,
+                         num_attention_heads=cfg.num_attention_heads,
+                         num_key_value_heads=cfg.num_key_value_heads,
+                         intermediate_size=cfg.intermediate_size, rms_norm_eps=cfg.rms_norm_eps,
+                         rope_parameters={"rope_type": "default", "rope_theta": cfg.rope_theta},
+                         tie_word_embeddings=cfg.tie_word_embeddings, initializer_range=0.2)
     model = Qwen2ForCausalLM(config).float().eval()
     # Hugging Face starts biases at 0 and norms at 1, which would hide mistakes in either
     with torch.no_grad():
@@ -61,10 +57,20 @@ def tiny_hf(tiny_cfg):
     return model
 
 
+def load_hugging_face(hf, cfg):
+    state = {k: v.detach().clone() for k, v in hf.state_dict().items()
+             if k != "lm_head.weight" or not cfg.tie_word_embeddings}
+    return Model(merge_projections(state), cfg)
+
+
+@pytest.fixture(scope="session")
+def tiny_hf(tiny_cfg):
+    return hugging_face(tiny_cfg)
+
+
 @pytest.fixture(scope="session")
 def tiny_fp32(tiny_hf, tiny_cfg):
-    state = {k: v.detach().clone() for k, v in tiny_hf.state_dict().items() if k != "lm_head.weight"}
-    return Model(merge_projections(state), tiny_cfg)
+    return load_hugging_face(tiny_hf, tiny_cfg)
 
 
 @pytest.fixture(scope="session")
@@ -85,13 +91,13 @@ def device():
 @pytest.fixture(scope="session")
 def tok():
     from transformers import AutoTokenizer
-    return AutoTokenizer.from_pretrained(str(MODEL_DIR))
+    return AutoTokenizer.from_pretrained(MODEL_DIR)
 
 
 @pytest.fixture(scope="session")
 def fp32(device):
-    return Model(load_weights(str(MODEL_DIR / "model.safetensors"), device),
-                 ModelConfig.from_json(str(MODEL_DIR / "config.json")))
+    return Model(load_weights(MODEL_DIR, device),
+                 ModelConfig.from_json(f"{MODEL_DIR}/config.json"))
 
 
 @pytest.fixture(scope="session")

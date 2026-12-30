@@ -44,9 +44,10 @@ class TestAttentionKernelSwitch:
     def working_kernels(self, monkeypatch):
         monkeypatch.setattr(layers, "use_kernels", lambda x: True)
 
-    def test_only_used_for_its_head_size(self):
+    def test_only_used_for_its_head_sizes(self):
         assert layers.use_attention_kernel(None, 64)
-        assert not layers.use_attention_kernel(None, 128)
+        assert layers.use_attention_kernel(None, 128)
+        assert not layers.use_attention_kernel(None, 96)
 
     def test_can_be_switched_off(self, monkeypatch):
         monkeypatch.setattr(layers, "USE_ATTENTION_KERNEL", False)
@@ -92,7 +93,7 @@ class TestKernelWiring:
     def ext(self, monkeypatch, tiny_cfg):
         ext = FakeKernels()
         monkeypatch.setattr(kernels, "_ext", ext)
-        monkeypatch.setattr(kernels, "HEAD_DIM", tiny_cfg.head_dim)
+        monkeypatch.setattr(kernels, "HEAD_DIMS", (tiny_cfg.head_dim,))
         return ext
 
     def step(self, model):

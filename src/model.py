@@ -18,7 +18,7 @@ def forward(token_ids, weights, config, cache=None, last_only=False):
 
     if last_only:
         h = h[:, -1:]
-    logits = linear(h, weights, "model.embed_tokens.weight")
+    logits = linear(h, weights, config.output_layer)
     return logits, cache
 
 
@@ -45,4 +45,4 @@ def decode_step(tok, pos, weights, config, k_cache, v_cache, cos_table, sin_tabl
                            weights[p + "post_attention_layernorm.weight"], eps)
         x, h = add_rmsnorm(x, mlp(h, weights, i), weights[next_norm(i, config)], eps)
 
-    return linear(h, weights, "model.embed_tokens.weight")
+    return linear(h, weights, config.output_layer)

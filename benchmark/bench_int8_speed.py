@@ -1,14 +1,14 @@
 import time, torch
 from transformers import AutoTokenizer
 from src.loader import load_weights
-from src.config import ModelConfig
+from src.config import MODEL_DIR, ModelConfig
 from src.generate import greedy_cached, greedy_graph
 from src.quantize import quantize_model
 
 device = "cuda"
-tok = AutoTokenizer.from_pretrained("model")
-cfg = ModelConfig.from_json("model/config.json")
-fp32 = load_weights("model/model.safetensors", device)
+tok = AutoTokenizer.from_pretrained(MODEL_DIR)
+cfg = ModelConfig.from_json(f"{MODEL_DIR}/config.json")
+fp32 = load_weights(MODEL_DIR, device)
 int8 = quantize_model(fp32)
 
 msgs = [{"role": "user", "content": "Write a story about the ocean."}]

@@ -22,9 +22,9 @@ class TestFusedOps:
             results.append(fn(*[a.clone() for a in args]))
         return results
 
-    @pytest.mark.parametrize("shape", [(1, 1, 896), (8, 1, 896), (2, 37, 896)])
+    @pytest.mark.parametrize("shape", [(1, 1, 896), (8, 1, 896), (2, 37, 896), (2, 1, 1536)])
     def test_rmsnorm(self, shape):
-        w = self.rand(896)
+        w = self.rand(shape[-1])
         fused, plain = self.fused_and_plain(lambda x: layers.rmsnorm(x, w, 1e-6), self.rand(*shape))
         assert relative_error(fused, plain) < 1e-6
 
@@ -48,7 +48,17 @@ class TestFusedOps:
         assert torch.equal(fused, plain)
         assert torch.equal(fused[..., 1024:], qkv[..., 1024:])
 
-    @pytest.mark.parametrize("shape", [(1, 1, 9728), (5, 3, 9728)])
+    def test_rope_with_128_wide_heads(self):
+        self.cos, self.sin = (t.cuda() for t in layers.rope_tables(64, 128, 1000000.0))
+        pos = torch.randint(0, 64, (8,), device="cuda")
+
+        def rotate(x):
+            layers.rope_(x, self.cos, self.sin, pos, 14, 128)
+            return x
+        fused, plain = self.fused_and_plain(rotate, self.rand(8, 1, 2048))
+        assert torch.equal(fused, plain)
+
+    @pytest.mark.parametrize("shape", [(1, 1, 9728), (5, 3, 9728), (2, 1, 17920)])
     def test_silu_mul(self, shape):
         assert relative_error(*self.fused_and_plain(layers.silu_mul, self.rand(*shape))) < 1e-6
 

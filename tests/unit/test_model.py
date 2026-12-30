@@ -1,8 +1,11 @@
+import dataclasses
 import pytest
 import torch
 from src.layers import rope_tables
 from src.model import decode_step
-from tests.base import max_error
+from src.quantize import quantize_model
+from tests.base import Model, max_error, relative_error
+from tests.conftest import hugging_face, load_hugging_face
 
 
 class TestForward:
@@ -24,6 +27,31 @@ class TestForward:
         for i in range(3, prompt.shape[1]):
             logits, cache = tiny.step(prompt[:, i:i + 1], cache)
             assert max_error(logits[:, 0], full[:, i]) < 1e-4
+
+
+# the head layout of each size, with two layers and a small vocabulary
+BIGGER = {"1.5B": (12, 2, True), "3B": (16, 2, True), "7B": (28, 4, False)}
+
+
+@pytest.fixture(scope="module", params=BIGGER)
+def pair(request, tiny_cfg):
+    heads, kv_heads, tied = BIGGER[request.param]
+    cfg = dataclasses.replace(tiny_cfg, hidden_size=heads * 128, num_attention_heads=heads,
+                              num_key_value_heads=kv_heads, head_dim=128, tie_word_embeddings=tied)
+    hf = hugging_face(cfg)
+    return hf, load_hugging_face(hf, cfg)
+
+
+class TestBiggerModels:
+    def test_matches_hugging_face(self, pair, prompt):
+        hf, model = pair
+        with torch.no_grad():
+            ref = hf(prompt).logits
+        assert relative_error(model.logits(prompt), ref) < 1e-4
+
+    def test_int8_decoding_matches_the_full_pass(self, pair, prompt):
+        model = Model(quantize_model(pair[1].weights), pair[1].cfg).with_eos()
+        assert torch.equal(model.cached(prompt, 10), model.greedy(prompt, 10))
 
 
 class TestDecodeStep:

@@ -35,6 +35,6 @@ class TestModelConfig:
         with pytest.raises(KeyError):
             self.load(tmp_path, fields={"vocab_size": 100})
 
-    def test_separate_output_layer_is_refused(self, tmp_path):
-        with pytest.raises(ValueError):
-            self.load(tmp_path, fields={**self.FIELDS, "tie_word_embeddings": False})
+    @pytest.mark.parametrize("tied, name", [(True, "model.embed_tokens.weight"), (False, "lm_head.weight")])
+    def test_output_layer(self, tmp_path, tied, name):
+        assert self.load(tmp_path, fields={**self.FIELDS, "tie_word_embeddings": tied}).output_layer == name

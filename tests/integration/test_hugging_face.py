@@ -1,5 +1,6 @@
 import pytest
 import torch
+from src.config import MODEL_DIR
 from src.layers import embedding, rmsnorm, attention, mlp
 from tests.base import Prompts, max_error
 
@@ -12,7 +13,7 @@ class TestAgainstHuggingFace:
     @pytest.fixture(scope="class")
     def ref(self, ids, device):
         from transformers import AutoModelForCausalLM
-        hf = AutoModelForCausalLM.from_pretrained("model", torch_dtype=torch.float32).to(device).eval()
+        hf = AutoModelForCausalLM.from_pretrained(MODEL_DIR, torch_dtype=torch.float32).to(device).eval()
         outputs = {}
 
         def save(name):

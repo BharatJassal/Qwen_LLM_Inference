@@ -3,6 +3,7 @@ __pycache__/
 .git/
 .github/
 model/
+models/
 tests/
 benchmark/
 *.pyc

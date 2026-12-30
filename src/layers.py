@@ -12,7 +12,7 @@ def use_kernels(x):
     return USE_FUSED and x.is_cuda and kernels.available()
 
 def use_attention_kernel(x, head_dim):
-    return USE_ATTENTION_KERNEL and head_dim == kernels.HEAD_DIM and use_kernels(x)
+    return USE_ATTENTION_KERNEL and head_dim in kernels.HEAD_DIMS and use_kernels(x)
 
 def linear(x, weights, key, bias=None):
     w = weights[key]

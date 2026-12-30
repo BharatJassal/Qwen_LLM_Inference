@@ -1,6 +1,8 @@
 import asyncio
 import importlib
 import json
+import os
+import subprocess
 import sys
 import threading
 import time
@@ -277,6 +279,15 @@ class TestOpenAI:
         assert last.choices[0].finish_reason == "length"
         assert engine.seen == [(9, 0.3, 0.5)]
         assert seen == [(self.MESSAGES, {"tokenize": False, "add_generation_prompt": True})]
+
+    @pytest.mark.parametrize("folder, name", [
+        ("model", "qwen2.5-0.5b-instruct"), ("models/Qwen2.5-1.5B-Instruct", "qwen2.5-1.5b-instruct"),
+    ])
+    def test_model_name_follows_the_folder(self, folder, name):
+        code = "from src.openai_api import MODEL_NAME; print(MODEL_NAME)"
+        run = subprocess.run([sys.executable, "-c", code], env={**os.environ, "MODEL_DIR": folder},
+                             capture_output=True, text=True, check=True)
+        assert run.stdout.strip() == name
 
     def test_model_list(self, client):
         assert client.get("/v1/models").json()["data"][0]["id"] == "qwen2.5-0.5b-instruct"

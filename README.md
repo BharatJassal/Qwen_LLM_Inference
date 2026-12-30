@@ -1,6 +1,6 @@
 # Qwen LLM Inference
 
-An inference engine for **Qwen2.5-0.5B-Instruct** written from scratch: it loads the raw `safetensors` weights and runs the model in PyTorch plus custom CUDA kernels, without `transformers` in the model path. Every component is checked against Hugging Face.
+An inference engine for **Qwen2.5-0.5B-Instruct** written from scratch: it loads the raw `safetensors` weights and runs the model in PyTorch plus custom CUDA kernels, without `transformers` in the model path. The output is checked against Hugging Face.
 
 On a GTX 1080 Ti it decodes **285 tok/s with INT8 weights, 1.4x llama.cpp and 4x Hugging Face transformers**, and serves concurrent requests with continuous batching at up to 521 tok/s combined.
 
@@ -12,10 +12,11 @@ On a GTX 1080 Ti it decodes **285 tok/s with INT8 weights, 1.4x llama.cpp and 4x
 
 - Llama-style architecture by hand: RoPE, grouped-query attention, SwiGLU, RMSNorm, KV cache, greedy and top-p sampling
 - Per-row INT8 quantization: 4x smaller model, under 1% perplexity cost
-- CUDA kernels: an INT8 matrix-vector kernel (batch 1 to 8), fused RMSNorm + residual add, RoPE and SiLU
-- CUDA graphs: each token is one graph replay instead of ~400 kernel launches
+- CUDA kernels: an INT8 matrix-vector kernel (batch 1 to 8), attention, RMSNorm + residual add, RoPE and SiLU
+- CUDA graphs: each token is one graph replay instead of hundreds of kernel launches
+- Speculative decoding: guesses up to 7 tokens from earlier text and checks them in one step
 - Profiling with nvprof and a bandwidth model
-- FastAPI server with token streaming, a chat UI and continuous batching
+- FastAPI server with continuous batching, a prefix cache, an OpenAI compatible API, a chat UI, and Prometheus and Grafana metrics
 
 ## Architecture
 
@@ -53,15 +54,15 @@ flowchart TB
 | Logits | vs Hugging Face, FP32 | max abs. diff 6.1e-05 (gate < 1e-3) |
 | Layer components | forward hooks on HF, layer 0 | RMSNorm, attention, MLP all < 1e-4 |
 | KV cache | 300-token greedy decode, cached vs uncached | identical tokens |
-| INT8 kernel | every projection, batch 1 to 8, with and without bias, vs dequantize + matmul | max rel. error 2.4e-07 |
+| INT8 kernel | every projection, batch 1 to 8, with and without bias, vs dequantize + matmul | max rel. error 2.6e-07 |
 | Fused RMSNorm, RoPE, SiLU | vs the PyTorch versions | RMSNorm 1.2e-07, RoPE and SiLU bit-identical |
-| All custom kernels | 200-token INT8 greedy decode vs plain PyTorch | identical tokens |
+| INT8, RMSNorm, RoPE and SiLU kernels | 200-token INT8 greedy decode vs plain PyTorch | identical tokens |
 | CUDA graph decode | 300-token greedy and 100-token seeded sampling, FP32 and INT8, vs cached | identical tokens |
 | Continuous batching | 6 greedy requests on 4 slots vs `greedy_cached`, FP32 and INT8 | identical tokens |
 
 ## How it got fast
 
-GTX 1080 Ti (484 GB/s), Windows 11, PyTorch cu126, CUDA 12.6. 300 generated tokens, one request. Rows are from different sessions and can differ from the chart by a few percent. Raw runs in [`benchmark/RESULTS.md`](benchmark/RESULTS.md).
+GTX 1080 Ti (484 GB/s), Windows 11, PyTorch cu126, CUDA 12.6. 300 generated tokens, one request. Rows are from different sessions and can differ from the chart by a few percent. Raw runs in [`benchmark/RESULTS.md`](benchmark/RESULTS.md). Every speed here was measured before the attention kernel, speculative decoding, chunked prefill and the prefix cache, which have no GPU numbers yet.
 
 | Step | tok/s |
 |---|---|
@@ -106,7 +107,8 @@ Decode is memory-bound: one GEMV per projection. [`int8_gemv_ext.cu`](cuda/int8_
 | v1: one block per row | 73.37 | 37.81 | 14.16 |
 | v2: one warp per row, shuffle reduction | 31.19 | 38.08 | 7.12 |
 | v3: `char4`/`float4` vector loads (final) | 18.76 | 17.50 | 6.21 |
-| cuBLAS FP32 | 54.98 | 54.67 | 12.00 |
+| v3, later rerun with cuBLAS | 18.36 | 15.82 | 6.73 |
+| cuBLAS FP32, same rerun | 54.98 | 54.67 | 12.00 |
 | **v3 speedup over cuBLAS** | **2.99x** | **3.46x** | **1.78x** |
 
 q/o gains least because ~6 µs is close to the ~5 µs cost of launching an empty kernel. Tried and dropped on top of v3: 16-byte weight loads (slower, the matching `x` reads scatter), staging `x` in shared memory (mixed), `#pragma unroll` (no change).
@@ -122,7 +124,7 @@ q/o gains least because ~6 µs is close to the ~5 µs cost of launching an empty
 | qkv 1152x896 | 1 | 9.31 | 64.15 | 15.80 |
 | qkv | 8 | 20.53 | 74.49 | 24.97 |
 
-The lead over FP32 shrinks at batch 8, where the kernel does 8x the math per weight byte. It is ~4x faster than dequantizing, which batched INT8 used before.
+The lead over FP32 shrinks at batch 8, where the kernel does 8x the math per weight byte. At batch 8 it is ~4x faster than dequantizing, which batched INT8 used before.
 
 ### 4. CUDA graphs
 
@@ -150,7 +152,7 @@ Timings include prefill and graph capture. Dequantizing on every call instead of
 | Without graph, after fusion | 15.09 ms | | 84% | 490 |
 | With graph, after fusion | 3.16 ms | | 11% | 397 |
 
-Traced steps are slower than untraced ones. The idle time left with the graph is between steps: picking the token, `.item()` and launching the next replay. Current code:
+Traced steps are slower than untraced ones. The idle time left with the graph is between steps: picking the token, `.item()` and launching the next replay. Before the attention kernel:
 
 ![INT8 decode timeline with and without CUDA graph](benchmark/timeline.svg)
 
@@ -158,7 +160,7 @@ Traced steps are slower than untraced ones. The idle time left with the graph is
 
 Quantizing the output layer cut the bytes read per token 1.82x (~904 MB to ~496 MB) but sped decoding up only 1.21x.
 
-**Bandwidth model.** [`bench_bandwidth`](benchmark/bench_bandwidth.py) compares step time against bytes read over bandwidth, using a device copy (~340 GB/s) as the reference instead of the 484 GB/s spec. It replays one step's graph 200 times, then profiles it and groups every kernel (median of 3, 512-token KV cache, before fusion):
+**Bandwidth model.** [`bench_bandwidth`](benchmark/bench_bandwidth.py) compares step time against bytes read over bandwidth, using a device copy (~354 GB/s) as the reference instead of the 484 GB/s spec. It replays one step's graph 200 times, then profiles it and groups every kernel (median of 3, 512-token KV cache, before fusion):
 
 | | FP32 | INT8 |
 |---|---|---|
@@ -188,7 +190,7 @@ Quantizing the output layer cut the bytes read per token 1.82x (~904 MB to ~496 
 | down (896x4864) | 15.7 / 279 | 14.58 / 301 |
 | output layer (151936x896) | 386.5 / 354 | 359.18 / 381 |
 
-Before merging, k and v launched only 16 blocks on 28 SMs, and q, k, v and o took 26% of the matmul time for 4% of the bytes. The output layer beats the copy reference because a copy reads and writes every byte, a matmul mostly reads.
+Before merging, k and v launched only 16 blocks on 28 SMs, and q, k, v and o took 21% of the matmul time for 9% of the bytes. The output layer beats the copy reference because a copy reads and writes every byte, a matmul mostly reads.
 
 **Fusion.** The fixes, in [`fused_ops.cu`](cuda/fused_ops.cu) and [`loader.py`](src/loader.py):
 
@@ -196,8 +198,9 @@ Before merging, k and v launched only 16 blocks on 28 SMs, and q, k, v and o too
 - **Fused residual add + RMSNorm:** one block per row, warp-shuffle reduction, also writes `x + residual` for the next layer. The layer loop in [`model.py`](src/model.py) carries the sum and its normalized copy, so every residual add joins the next norm. One kernel instead of up to 8.
 - **Fused RoPE:** rotates q and k in place in the qkv output. `__fmul_rn`/`__fadd_rn` prevent FMA contraction, keeping it bit-identical to PyTorch.
 - **Fused SiLU x up** on the gate_up output.
+- **Fused attention** ([`attention.cu`](cuda/attention.cu)), added later: one kernel stores the new K/V, runs the softmax and reads only the filled part of the cache. Not in the numbers below.
 
-Each op in [`layers.py`](src/layers.py) falls back to PyTorch on CPU or a failed build. Perplexity is unchanged to 4 decimals. Each stage via `bench_bandwidth`, three versions in alternating rounds, median of 3:
+Each op in [`layers.py`](src/layers.py) falls back to PyTorch on CPU or a failed build. INT8 perplexity is unchanged to 4 decimals. Each stage via `bench_bandwidth`, three versions in alternating rounds, median of 3:
 
 | INT8 decode step | Kernels | Time | Steps/s |
 |---|---|---|---|
@@ -217,7 +220,7 @@ FP32 went from 9.431 to 7.607 ms per step. In the trace, one layer dropped from 
 
 ### 6. Against the baselines
 
-[`bench_baselines`](benchmark/bench_baselines.py), same chat prompt, 300 greedy tokens, one request, median of 3:
+[`bench_baselines`](benchmark/bench_baselines.py), 300 greedy tokens, one request, median of 3. This engine and Hugging Face answer the same chat prompt. llama.cpp runs its own `llama-bench`, which starts without a prompt and reports the mean of 3:
 
 | Setup | tok/s |
 |---|---|
@@ -228,9 +231,9 @@ FP32 went from 9.431 to 7.607 ms per step. In the trace, one layer dropped from 
 | Hugging Face transformers, FP32 | 71.2 |
 
 - Hugging Face is the same speed in FP16 and FP32: at ~14 ms per token it is launch-bound, not memory-bound.
-- llama.cpp is more general and faster at processing prompts. Its Q8_0 format stores an FP16 scale per 32 weights and an untied output matrix.
+- llama.cpp is more general. Its Q8_0 format stores an FP16 scale per 32 weights, and Qwen's file has a separate output matrix.
 
-The speed doesn't come from cruder rounding. Perplexity on the first 100 windows of WikiText-2, 512 tokens each, with both engines running the same weights ([`bench_quality`](benchmark/bench_quality.py)):
+The speed doesn't come from cruder rounding. Perplexity on the first 100 windows of WikiText-2, 512 tokens each, with both engines running the same weights ([`bench_quality`](benchmark/bench_quality.py)). The speed test above used Qwen's own Q8_0 file instead:
 
 | Setup | Size | Perplexity | Cost of 8 bit |
 |---|---|---|---|
@@ -245,11 +248,11 @@ Both changes are under 0.2%, too small to say either one is more accurate.
 
 A FastAPI app streams tokens to a browser chat UI. Requests go through [`BatchEngine`](src/batching.py), with INT8 weights when the kernels build and FP32 otherwise.
 
-- A background thread owns the GPU. Each request gets a slot in a preallocated KV cache (8 slots, 2048 tokens each), is prefilled in chunks between decode steps so a long prompt doesn't stall the others, then joins the batch. Finished or disconnected requests free their slot immediately.
+- A background thread owns the GPU. Each request gets a slot in a preallocated KV cache (8 slots, 2048 tokens each), is prefilled in chunks between decode steps so a long prompt doesn't stall the others, then joins the batch. Finished or disconnected requests free their slot before the next step.
 - A finished slot keeps its keys and values. A new prompt that starts the same way (the next turn of a chat, a shared document) copies them and only computes the rest.
 - Each step is one CUDA graph replay of the same batched `decode_step` as the single-request path, captured at startup for 1, 2, 4 and 8 requests.
 - Each request keeps its own temperature and top-p.
-- `/v1/chat/completions` works with the OpenAI client. When 64 requests are already waiting, new ones get a 429.
+- `/v1/chat/completions` works with the OpenAI client. Options it doesn't support, like `stop` or `tools`, are errors. When 64 requests are already waiting, new ones get a 429.
 - `/metrics` exports time to first token, token gaps, queue depth and prefix cache hits. `docker compose up` in [`monitoring`](monitoring) starts the engine with Prometheus and a Grafana dashboard on port 3000.
 
 Combined throughput, 100 greedy tokens per request, median of 3 ([`bench_batching`](benchmark/bench_batching.py)):
@@ -261,11 +264,11 @@ Combined throughput, 100 greedy tokens per request, median of 3 ([`bench_batchin
 | FP32 | 8 | 134.7 | 475.2 | 3.55x |
 | INT8 | 1 | 281.5 | 195.5 | 0.70x |
 | INT8 | 4 | 267.1 | 416.3 | 1.56x |
-| INT8 | 8 | 263.9 | **520.5** | 1.98x |
+| INT8 | 8 | 263.9 | **520.5** | 1.97x |
 
-INT8 gains less from batching since each step already reads 4x fewer bytes, but stays ahead of FP32 at every load (1.68x for one request, 1.10x for eight). A lone request is 31% slower than the single-request path because it attends over its full 2048-token slot.
+INT8 gains less from batching since each step already reads 4x fewer bytes, but stays ahead of FP32 at every load (1.68x for one request, 1.10x for eight). A lone request was 31% slower than the single-request path because it attended over its full 2048-token slot, which the attention kernel no longer does.
 
-**Load test**, one burst with one request per client, FP32, up to 100 tokens each, median of 3:
+**Load test** from an earlier version, one burst with one request per client, FP32, up to 100 tokens each, median of 3:
 
 | Clients | One at a time: p50 / slowest / req/s | Batched: p50 / slowest / req/s |
 |---|---|---|
@@ -275,18 +278,10 @@ INT8 gains less from batching since each step already reads 4x fewer bytes, but 
 
 Serving INT8 (before the output layer was quantized): 1.22, 1.81 and 2.78 s p50 at 1, 4 and 8 clients (2.87 req/s at 8). Single-client latency varies between runs (0.47 to 1.54 s) because requests sample at temperature 0.7 and stop at end of sequence.
 
-On CPU (50-token replies), one request at a time:
-
-| Clients | p50 | Slowest | Req/s |
-|---|---|---|---|
-| 1 | 10.28 s | 10.28 s | 0.10 |
-| 4 | 58.13 s | 77.89 s | 0.05 |
-| 8 | 66.44 s | 118.90 s | 0.07 |
-
 ## What's left
 
 - **o and down** use only 112 blocks on 28 SMs (163 to 301 GB/s).
-- **The gap between steps** (~0.3 to 0.5 ms per token) from picking the token on the CPU with `.item()`.
+- **The gap between steps** (~0.3 to 0.5 ms per token) from copying each picked token to the CPU with `.item()`.
 
 ## Usage
 
@@ -344,7 +339,7 @@ Run any of these with `python -m <name>`:
 | Benchmark | Measures |
 |---|---|
 | `benchmark.benchmark` | 30, 150, 300 tokens, cached vs uncached |
-| `benchmark.benchmark_quantized` | FP32 vs INT8 memory and perplexity |
+| `benchmark.benchmark_quantized` | FP32 vs INT8 memory and perplexity, needs [Pride and Prejudice](https://www.gutenberg.org/ebooks/1342) saved as `gutenberg.txt` |
 | `benchmark.bench_quality` | what 8 bit costs here vs llama.cpp Q8_0, both scored on WikiText 2. Runs on a CPU, needs `brew install llama.cpp` and `requirements-dev.txt` |
 | `benchmark.bench_int8_speed` | FP32 and INT8 decode, with and without CUDA graphs |
 | `benchmark.bench_int8_batch` | kernel at batch 1 to 8 vs dequantize and cuBLAS |

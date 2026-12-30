@@ -4,7 +4,8 @@ import torch
 from torch.utils.cpp_extension import load, _get_build_directory
 
 MAX_BATCH = 8
-HEAD_DIM = 64
+HEAD_DIMS = (64, 128)
+# at least the head size
 ATTENTION_THREADS = 512
 SOURCES = ["bindings.cpp", "int8_gemv_ext.cu", "fused_ops.cu", "attention.cu"]
 _ext = None

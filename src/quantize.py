@@ -13,10 +13,13 @@ def dequantize_weight(w_int, scales):
     w_dequantized = w_int * scales
     return w_dequantized
 
+def is_matrix(key):
+    return key.endswith("_proj.weight") or key in ("model.embed_tokens.weight", "lm_head.weight")
+
 def quantize_model(weights):
     quantized = {}
     for key, value in weights.items():
-        if key.endswith("_proj.weight") or key == "model.embed_tokens.weight":
+        if is_matrix(key):
             quantized[key] = quantize_weight(value)
         else:
             quantized[key] = value

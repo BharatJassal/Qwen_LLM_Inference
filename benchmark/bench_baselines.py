@@ -3,14 +3,13 @@ import statistics
 import subprocess
 import sys
 import time
+from pathlib import Path
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
-from src.loader import load_weights
-from src.config import ModelConfig
+from src.loader import load_weights, weight_files
+from src.config import MODEL_DIR, ModelConfig
 from src.generate import greedy_graph
-from src.quantize import quantize_model
 
-MODEL_DIR = "model"
 NEW_TOKENS = 300
 RUNS = 3
 ENGINE, OTHER = "#2a78d6", "#8a8983"
@@ -34,6 +33,16 @@ def llama_cpp(bench_exe, gguf):
     return statistics.median(json.loads(out.stdout)[0]["samples_ts"])
 
 
+def model_name():
+    return "Qwen2.5-0.5B" if MODEL_DIR == "model" else Path(MODEL_DIR).name.removesuffix("-Instruct")
+
+
+def fits(bytes_per_weight):
+    """Whether the weights leave a tenth of the GPU free. The files hold 2 bytes per weight."""
+    size = sum(f.stat().st_size for f in weight_files(MODEL_DIR)) / 2 * bytes_per_weight
+    return size < 0.9 * torch.cuda.mem_get_info()[1]
+
+
 def chart(results, out):
     rows = sorted(results.items(), key=lambda r: -r[1])
     x0, width, top, row = 250, 420, 56, 38
@@ -41,7 +50,7 @@ def chart(results, out):
     height = top + row * len(rows) + 30
     parts = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 {height}" font-family="sans-serif" font-size="13">',
              f'<rect width="760" height="{height}" fill="#fcfcfb"/>',
-             '<text x="16" y="26" font-size="15" font-weight="bold" fill="#0b0b0b">Decode speed, Qwen2.5-0.5B on a GTX 1080 Ti</text>',
+             f'<text x="16" y="26" font-size="15" font-weight="bold" fill="#0b0b0b">Decode speed, {model_name()} on {torch.cuda.get_device_name()}</text>',
              f'<text x="16" y="44" fill="#52514e">tok/s, one request, {NEW_TOKENS} generated tokens</text>']
     for i, (name, rate) in enumerate(rows):
         y = top + i * row
@@ -60,13 +69,16 @@ def chart(results, out):
 
 def main():
     tok = AutoTokenizer.from_pretrained(MODEL_DIR)
-    cfg = ModelConfig.from_json("model/config.json")
+    cfg = ModelConfig.from_json(f"{MODEL_DIR}/config.json")
     msgs = [{"role": "user", "content": "Write a story about the ocean."}]
     text = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
     ids = tok(text, return_tensors="pt").input_ids.to("cuda")
 
     results = {}
     for dtype in (torch.float32, torch.float16):
+        if not fits(dtype.itemsize):
+            print(f"skipping Hugging Face {dtype}, it does not fit on this GPU")
+            continue
         hf = AutoModelForCausalLM.from_pretrained(MODEL_DIR, dtype=dtype).to("cuda").eval()
 
         def run(n):
@@ -78,9 +90,14 @@ def main():
         del hf
         torch.cuda.empty_cache()
 
-    fp32 = load_weights("model/model.safetensors", "cuda")
-    for name, w in [("this engine, FP32", fp32), ("this engine, INT8", quantize_model(fp32))]:
+    for name, int8 in [("this engine, FP32", False), ("this engine, INT8", True)]:
+        if not int8 and not fits(4):
+            print(f"skipping {name}, it does not fit on this GPU")
+            continue
+        w = load_weights(MODEL_DIR, "cuda", quantize=int8)
         results[name] = timed(lambda n: greedy_graph(ids, w, cfg, max_new_tokens=n).shape[1] - ids.shape[1])
+        del w
+        torch.cuda.empty_cache()
 
     # optional arguments: path to llama bench, path to the gguf
     if len(sys.argv) == 3:
@@ -88,7 +105,7 @@ def main():
 
     for name, rate in results.items():
         print(f"{name:>32}: {rate:6.1f} tok/s")
-    chart(results, "benchmark/baselines.svg")
+    chart(results, "benchmark/baselines.svg" if MODEL_DIR == "model" else f"benchmark/baselines-{model_name()}.svg")
 
 
 if __name__ == "__main__":

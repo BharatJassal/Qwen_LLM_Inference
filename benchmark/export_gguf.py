@@ -3,6 +3,7 @@ from pathlib import Path
 import gguf
 import torch
 from safetensors import safe_open
+from src.loader import weight_files
 
 LAYER_NAMES = {
     "self_attn.q_proj": "attn_q",
@@ -29,6 +30,8 @@ class GGUFExport:
     def tensor_name(name):
         if name == "model.embed_tokens.weight":
             return "token_embd.weight"
+        if name == "lm_head.weight":
+            return "output.weight"
         if name == "model.norm.weight":
             return "output_norm.weight"
         _, _, layer, rest = name.split(".", 3)
@@ -69,11 +72,12 @@ class GGUFExport:
         out = gguf.GGUFWriter(str(path), "qwen2")
         self.add_config(out)
         self.add_tokenizer(out)
-        with safe_open(str(self.dir / "model.safetensors"), framework="pt") as f:
-            for name in f.keys():
-                w = f.get_tensor(name)
-                w = w.to(torch.float16 if w.dim() == 2 else torch.float32)
-                out.add_tensor(self.tensor_name(name), w.numpy())
+        for file in weight_files(self.dir):
+            with safe_open(str(file), framework="pt") as f:
+                for name in f.keys():
+                    w = f.get_tensor(name)
+                    w = w.to(torch.float16 if w.dim() == 2 else torch.float32)
+                    out.add_tensor(self.tensor_name(name), w.numpy())
         out.write_header_to_file()
         out.write_kv_data_to_file()
         out.write_tensors_to_file()

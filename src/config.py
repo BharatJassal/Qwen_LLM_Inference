@@ -1,6 +1,9 @@
 from dataclasses import dataclass
 import json
 import os
+
+MODEL_DIR = os.environ.get("MODEL_DIR", "model")
+
 @dataclass
 class ModelConfig:
     vocab_size: int
@@ -25,8 +28,6 @@ class ModelConfig:
         if os.path.exists(gen_file):
             with open(gen_file, "r") as f:
                 eos += [t for t in as_list(json.load(f).get("eos_token_id", [])) if t not in eos]
-        if not config["tie_word_embeddings"]:
-            raise ValueError("models with a separate output layer are not supported")
         return cls(
             vocab_size = config["vocab_size"],
             hidden_size = config["hidden_size"],
@@ -41,10 +42,15 @@ class ModelConfig:
             eos_token_ids = tuple(eos)
         )
 
+    @property
+    def output_layer(self):
+        # small Qwen models reuse the embedding table, 7B and up have a separate matrix
+        return "model.embed_tokens.weight" if self.tie_word_embeddings else "lm_head.weight"
+
 
 def as_list(x):
     return list(x) if isinstance(x, list) else [x]
 
 if __name__ == "__main__":
-    config = ModelConfig.from_json("../model/config.json")
+    config = ModelConfig.from_json(f"{MODEL_DIR}/config.json")
     print(config)

@@ -7,7 +7,7 @@ from transformers import AutoTokenizer
 from benchmark.bench_speculative import chart
 from src import kernels, layers
 from src.batching import BatchEngine
-from src.config import ModelConfig
+from src.config import MODEL_DIR, ModelConfig
 from src.generate import greedy_graph
 from src.layers import cached_attention, rows_and_mask
 from src.loader import load_weights
@@ -129,12 +129,12 @@ def main():
     args = parser.parse_args()
     assert kernels.available(), "needs an NVIDIA GPU and the CUDA kernels"
 
-    cfg = ModelConfig.from_json("model/config.json")
-    tok = AutoTokenizer.from_pretrained("model")
+    cfg = ModelConfig.from_json(f"{MODEL_DIR}/config.json")
+    tok = AutoTokenizer.from_pretrained(MODEL_DIR)
     text = tok.apply_chat_template([{"role": "user", "content": "Describe a sunset in detail."}], tokenize=False,
                                    add_generation_prompt=True)
     ids = tok(text, return_tensors="pt").input_ids.cuda()
-    fp32 = load_weights("model/model.safetensors", "cuda")
+    fp32 = load_weights(MODEL_DIR, "cuda")
 
     with torch.no_grad():
         default = kernels.ATTENTION_THREADS

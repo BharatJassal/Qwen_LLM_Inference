@@ -3,7 +3,7 @@ from collections import defaultdict
 from torch.profiler import profile, ProfilerActivity
 from torch.autograd import DeviceType
 from src.loader import load_weights
-from src.config import ModelConfig
+from src.config import MODEL_DIR, ModelConfig
 from src.model import decode_step
 from src.layers import rope_tables, use_attention_kernel
 from src.quantize import quantize_model, memory
@@ -15,8 +15,8 @@ STEPS = 200
 FILLED = 300  # cached tokens at the first step, so attention does a realistic amount of work
 GB = 1e9
 
-cfg = ModelConfig.from_json("model/config.json")
-fp32 = load_weights("model/model.safetensors", "cuda")
+cfg = ModelConfig.from_json(f"{MODEL_DIR}/config.json")
+fp32 = load_weights(MODEL_DIR, "cuda")
 int8 = quantize_model(fp32)
 
 

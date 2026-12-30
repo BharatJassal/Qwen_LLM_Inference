@@ -35,11 +35,13 @@ class TestQuantizeModel:
         ("model.layers.0.self_attn.qkv_proj.weight", True),
         ("model.layers.0.mlp.down_proj.weight", True),
         ("model.embed_tokens.weight", True),
+        ("lm_head.weight", True),
         ("model.layers.0.self_attn.qkv_proj.bias", False),
         ("model.norm.weight", False),
     ])
     def test_only_matrices_are_quantized(self, tiny_fp32, key, is_quantized):
-        assert isinstance(quantize_model(tiny_fp32.weights)[key], tuple) == is_quantized
+        weights = {**tiny_fp32.weights, "lm_head.weight": tiny_fp32.weights["model.embed_tokens.weight"]}
+        assert isinstance(quantize_model(weights)[key], tuple) == is_quantized
 
     def test_memory_counts_weights_and_scales(self):
         weights = {"a": (torch.zeros(4, 10, dtype=torch.int8), torch.zeros(4, 1)), "b": torch.zeros(5)}

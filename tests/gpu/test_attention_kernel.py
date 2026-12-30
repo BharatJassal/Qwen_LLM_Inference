@@ -5,11 +5,16 @@ from src.generate import greedy_graph
 from tests.base import Prompts, relative_error
 
 
-class TestAttentionKernel:
-    H, KV, D = 14, 2, 64
+# query heads, kv heads and head size of Qwen2.5 0.5B, 1.5B and 7B
+@pytest.fixture(params=[(14, 2, 64), (12, 2, 128), (28, 4, 128)], ids=["0.5B", "1.5B", "7B"])
+def shape(request):
+    return request.param
 
+
+class TestAttentionKernel:
     @pytest.fixture(autouse=True)
-    def setup(self, monkeypatch):
+    def setup(self, monkeypatch, shape):
+        self.H, self.KV, self.D = shape
         assert kernels.available(), "the CUDA kernels failed to build"
         torch.manual_seed(0)
         self.monkeypatch = monkeypatch
@@ -34,11 +39,15 @@ class TestAttentionKernel:
         assert torch.equal(k, k_plain)
         assert torch.equal(v, v_plain)
 
-    @pytest.mark.parametrize("threads", [64, 256, 512, 1024])
+    @pytest.mark.parametrize("threads", [128, 256, 512, 1024])
     @pytest.mark.parametrize("filled", [0, 1, 3, 4, 127, 128, 500, 2047])
     def test_one_token(self, filled, threads):
         self.monkeypatch.setattr(kernels, "ATTENTION_THREADS", threads)
         self.check([filled], 1, 2048)
+
+    def test_one_thread_per_value(self):
+        self.monkeypatch.setattr(kernels, "ATTENTION_THREADS", self.D)
+        self.check([500], 1, 2048)
 
     @pytest.mark.parametrize("tokens", [4, 8])
     @pytest.mark.parametrize("filled", [0, 5, 300])
@@ -51,17 +60,14 @@ class TestAttentionKernel:
     def test_several_tokens_in_several_slots(self):
         self.check([0, 5, 300], 4, 512)
 
-    def test_same_tokens_with_and_without_it(self, model, chat_ids):
-        ids = chat_ids(Prompts.UNIT_TESTS)
-        outputs = []
-        for on in (True, False):
-            self.monkeypatch.setattr(layers, "USE_ATTENTION_KERNEL", on)
-            outputs.append(greedy_graph(ids, model.weights, model.cfg, 300))
-        assert torch.equal(*outputs)
-
     @pytest.mark.parametrize("threads", [32, 100, 2048])
     def test_rejects_bad_thread_counts(self, threads):
         self.monkeypatch.setattr(kernels, "ATTENTION_THREADS", threads)
+        with pytest.raises(RuntimeError):
+            kernels.attention(*self.inputs([3], 1, 16))
+
+    def test_rejects_fewer_threads_than_values(self):
+        self.monkeypatch.setattr(kernels, "ATTENTION_THREADS", self.D - 32)
         with pytest.raises(RuntimeError):
             kernels.attention(*self.inputs([3], 1, 16))
 
@@ -71,3 +77,12 @@ class TestAttentionKernel:
                      (qkv, k, v, pos.repeat(2)), (qkv, k, v, pos.int())):
             with pytest.raises(RuntimeError):
                 kernels.attention(*args)
+
+
+def test_same_tokens_with_and_without_it(model, chat_ids, monkeypatch):
+    ids = chat_ids(Prompts.UNIT_TESTS)
+    outputs = []
+    for on in (True, False):
+        monkeypatch.setattr(layers, "USE_ATTENTION_KERNEL", on)
+        outputs.append(greedy_graph(ids, model.weights, model.cfg, 300))
+    assert torch.equal(*outputs)

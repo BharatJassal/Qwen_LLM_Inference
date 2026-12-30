@@ -2,6 +2,7 @@
 __pycache__/
 *.safetensors
 model/
+models/
 gutenberg.txt
 *.exe
 *.exp

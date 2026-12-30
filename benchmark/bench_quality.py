@@ -12,7 +12,7 @@ import torch.nn.functional as F
 from huggingface_hub import hf_hub_download
 from transformers import AutoTokenizer
 from benchmark.export_gguf import GGUFExport
-from src.config import ModelConfig
+from src.config import MODEL_DIR, ModelConfig
 from src.loader import load_weights
 from src.model import forward
 from src.quantize import memory, quantize_model
@@ -101,7 +101,7 @@ def main():
     parser.add_argument("--window", type=int, default=512)
     parser.add_argument("--llama", help="folder with the llama.cpp programs, found on the PATH by default")
     parser.add_argument("--gpu-layers", type=int, default=99, help="0 keeps llama.cpp on the CPU")
-    parser.add_argument("--model", default="model")
+    parser.add_argument("--model", default=MODEL_DIR)
     parser.add_argument("--text", help="text file to score, WikiText 2 by default")
     args = parser.parse_args()
 
@@ -113,7 +113,7 @@ def main():
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     cfg = ModelConfig.from_json(f"{args.model}/config.json")
-    weights = load_weights(f"{args.model}/model.safetensors", device)
+    weights = load_weights(args.model, device)
     rows, full = [], None
     for name in ("This engine, FP32", "This engine, INT8"):
         print(name, file=sys.stderr)

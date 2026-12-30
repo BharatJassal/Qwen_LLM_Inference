@@ -43,14 +43,14 @@ class TestInt8Kernel:
         x, bias = self.inputs(name, 4), self.weights[f"model.layers.0.{name}.bias"]
         assert relative_error(self.run(name, x, bias), self.reference(name, x) + bias) < 1e-5
 
-    @pytest.mark.parametrize("shape, bias_len", [
-        ((kernels.MAX_BATCH + 1, 896), 1152),
-        ((3, 900), 1152),
-        ((4, 896), 1151),
+    @pytest.mark.parametrize("batch, extra_width, extra_bias", [
+        (kernels.MAX_BATCH + 1, 0, 0), (3, 4, 0), (4, 0, -1),
     ], ids=["batch", "width", "bias"])
-    def test_bad_shapes_are_rejected(self, shape, bias_len):
+    def test_bad_shapes_are_rejected(self, batch, extra_width, extra_bias):
+        rows, cols = self.weights["model.layers.0.self_attn.qkv_proj.weight"][0].shape
+        x = torch.randn(batch, cols + extra_width, device="cuda")
         with pytest.raises(RuntimeError):
-            self.run("self_attn.qkv_proj", torch.randn(shape, device="cuda"), torch.zeros(bias_len, device="cuda"))
+            self.run("self_attn.qkv_proj", x, torch.zeros(rows + extra_bias, device="cuda"))
 
     def test_decode_matches_plain_pytorch(self, int8, chat_ids, monkeypatch):
         ids = chat_ids(Prompts.SUNSET)

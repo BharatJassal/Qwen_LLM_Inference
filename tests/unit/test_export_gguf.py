@@ -31,6 +31,9 @@ class TestGGUFExport:
             expected = w.half() if w.dim() == 2 else w
             assert np.array_equal(written[GGUFExport.tensor_name(name)].data, expected.numpy()), name
 
+    def test_output_layer_name(self):
+        assert GGUFExport.tensor_name("lm_head.weight") == "output.weight"
+
     def test_settings_that_change_the_output(self, exported, tiny_cfg):
         assert exported.get_field("qwen2.rope.freq_base").contents() == tiny_cfg.rope_theta
         assert exported.get_field("qwen2.attention.head_count_kv").contents() == tiny_cfg.num_key_value_heads

@@ -110,6 +110,8 @@ torch::Tensor attention_forward(torch::Tensor qkv, torch::Tensor k_cache, torch:
     TORCH_CHECK(threads >= 64 && threads <= MAX_WARPS * LANES && threads % LANES == 0,
                 "threads must be a multiple of 32 from 64 to 1024");
 
+    TORCH_CHECK(k_cache.numel() > 0, "the cache is empty");
+
     int slots = k_cache.size(0), kv_heads = k_cache.size(1), max_len = k_cache.size(2);
     int tokens = pos.numel();
     int heads = qkv.size(-1) / HEAD_DIM - 2 * kv_heads;

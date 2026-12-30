@@ -1,5 +1,6 @@
 import pytest
 import torch
+from benchmark.bench_speculative import PROMPTS
 from src.detokenize import stream_text
 from src.quantize import memory
 from tests.base import Prompts
@@ -16,11 +17,11 @@ class TestGeneration:
         assert fp32.stream(ids, 30) == fp32.reply(ids, 30)
 
     def test_speculative_decoding_gives_the_same_tokens(self, model, chat_ids):
-        ids = chat_ids(f"Repeat this text word for word: {' '.join(Prompts.ALL)}")
+        ids = chat_ids(PROMPTS["Edit code"])
         decoder = model.speculative()
         tokens = list(decoder.stream(ids, 60))
         assert tokens == model.reply(ids, 60)
-        assert decoder.steps < len(tokens)
+        assert decoder.steps < len(tokens) / 2
 
     def test_eos_ids_come_from_both_config_files(self, fp32):
         assert fp32.cfg.eos_token_ids == (151645, 151643)

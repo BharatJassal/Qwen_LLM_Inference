@@ -5,7 +5,7 @@ from torch.autograd import DeviceType
 from src.loader import load_weights
 from src.config import ModelConfig
 from src.model import decode_step
-from src.layers import rope_tables
+from src.layers import rope_tables, use_attention_kernel
 from src.quantize import quantize_model, memory
 from benchmark.analyze_trace import category
 
@@ -58,8 +58,9 @@ def decode_graph(weights):
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         step()
-    # upper limit: the attention kernel only reads the filled part of the cache
-    kv_bytes = 2 * k_cache.numel() * k_cache.element_size()
+    # the attention kernel stops at the current position, PyTorch reads the whole cache every step
+    rows = (STEPS + 1) / 2 if use_attention_kernel(k_cache, cfg.head_dim) else MAX_LEN
+    kv_bytes = 2 * k_cache.numel() * k_cache.element_size() * rows / MAX_LEN
     return graph, pos, kv_bytes
 
 

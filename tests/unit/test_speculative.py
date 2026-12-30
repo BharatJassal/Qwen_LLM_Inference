@@ -85,18 +85,25 @@ class TestSpeculativeDecoder:
         torch.manual_seed(0)
         assert list(model.speculative(temperature, top_p).stream(prompt, self.N)) == plain
 
-    def test_stops_at_eos_inside_a_guess(self, model, prompt, monkeypatch):
+    @pytest.mark.parametrize("position", [0, 1])
+    def test_stops_at_every_eos_id_inside_a_guess(self, model, prompt, monkeypatch, position):
         answer = model.reply(prompt, self.N)
         stop = next(i for i in range(3, self.N) if answer[i] not in answer[:i])
-        ending = model.with_eos(answer[stop])
+        eos = [259, 259]
+        eos[position] = answer[stop]
+        ending = model.with_eos(*eos)
         self.right_guesses(monkeypatch, prompt, answer)
         assert list(ending.speculative().stream(prompt, self.N)) == answer[:stop]
 
-    @pytest.mark.parametrize("n", [0, 1, 2, 5, 9])
+    @pytest.mark.parametrize("n", [-1, 0, 1, 2, 5, 9])
     def test_never_goes_past_the_limit(self, model, prompt, n, monkeypatch):
         answer = model.reply(prompt, self.N)
         self.right_guesses(monkeypatch, prompt, answer)
-        assert list(model.speculative().stream(prompt, n)) == answer[:n]
+        assert list(model.speculative().stream(prompt, n)) == answer[:max(n, 0)]
+
+    @pytest.mark.parametrize("widths", [(1,), (1, 8), (1, 2, 4)])
+    def test_other_step_widths(self, model, prompt, widths):
+        assert list(model.speculative(widths=widths).stream(prompt, self.N)) == model.reply(prompt, self.N)
 
     def test_guesses_more_after_a_hit_and_less_after_a_miss(self, model, prompt, monkeypatch):
         full = prompt[0].tolist() + model.reply(prompt, self.N)

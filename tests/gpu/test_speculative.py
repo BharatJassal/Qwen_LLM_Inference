@@ -1,9 +1,10 @@
 import pytest
 import torch
+from benchmark.bench_speculative import PROMPTS
 from src.speculative import greedy_speculative
 from tests.base import Prompts
 
-COPY = "Repeat this text word for word, twice: " + " ".join(Prompts.ALL)
+COPY = PROMPTS["Edit code"]
 
 
 class TestSpeculative:

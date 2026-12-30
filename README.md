@@ -130,7 +130,7 @@ A 3x faster kernel barely changed end-to-end speed: INT8 was still slower than F
 
 [`stream_graph`](src/generate.py) prefills normally, then records one [`decode_step`](src/model.py) as a CUDA graph and replays it per token. Graphs need fixed shapes and addresses, so the decode step:
 
-- writes K/V in place into a preallocated cache and masks unwritten slots (the regular path uses `torch.cat`);
+- writes K/V in place into a preallocated cache and ignores unwritten slots (the regular path uses `torch.cat`);
 - keeps the RoPE tables and the position tensor on the GPU;
 - picks the token (`argmax` or top-p) outside the graph.
 
@@ -282,10 +282,8 @@ On CPU (50-token replies), one request at a time:
 
 ## What's left
 
-- **Attention** is 24% of a step: cuBLAS batched matmuls and a separate softmax per layer over the whole preallocated cache. A fused decode attention kernel would also fix the slow lone request in the batch engine.
 - **o and down** use only 112 blocks on 28 SMs (163 to 301 GB/s).
 - **The gap between steps** (~0.3 to 0.5 ms per token) from picking the token on the CPU with `.item()`.
-- **Speculative decoding** with prompt lookup.
 
 ## Usage
 

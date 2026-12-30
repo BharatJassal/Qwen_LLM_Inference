@@ -29,7 +29,10 @@ class PromptLookup:
 
 
 class SpeculativeDecoder:
-    """Checks several guessed tokens in one step and keeps the ones the model would have picked."""
+    """Checks several guessed tokens in one step and keeps the ones the model would have picked.
+
+    One decoder runs one stream at a time.
+    """
 
     WIDTHS = (1, 4, 8)
 
@@ -42,8 +45,12 @@ class SpeculativeDecoder:
         self.widths = widths
         self.steps = self.guessed = self.accepted = 0
 
-    def pick(self, logits):
-        return sample(logits, self.temperature, self.top_p).item()
+    def picker(self, logits):
+        """Returns a function that picks the token after row i."""
+        if self.temperature <= 0:
+            # one trip to the GPU for the whole step
+            return logits.argmax(dim=-1).tolist().__getitem__
+        return lambda i: sample(logits[i], self.temperature, self.top_p).item()
 
     def prefill(self, ids, max_new_tokens):
         n, device = ids.shape[1], ids.device
@@ -61,7 +68,7 @@ class SpeculativeDecoder:
         self.positions = torch.arange(max_len, device=device)
         self.tok_pos = torch.zeros(2, self.widths[-1], dtype=torch.long, device=device)
         self.graphs = {}
-        return logits[0, -1]
+        return logits[0, -1:]
 
     def step(self, width):
         tok, pos = self.tok_pos[:, :width]
@@ -96,12 +103,12 @@ class SpeculativeDecoder:
 
     @torch.no_grad()
     def stream(self, ids, max_new_tokens):
-        if max_new_tokens == 0:
+        if max_new_tokens <= 0:
             return
         eos = self.config.eos_token_ids
         lookup = PromptLookup(ids[0].tolist(), self.ngram)
-        token = self.pick(self.prefill(ids, max_new_tokens))
-        level = 1
+        token = self.picker(self.prefill(ids, max_new_tokens))(0)
+        narrow = level = min(1, len(self.widths) - 1)
         left = max_new_tokens
         while token not in eos:
             yield token
@@ -111,15 +118,15 @@ class SpeculativeDecoder:
                 return
 
             guess = lookup.guess(min(self.widths[level] - 1, left - 1))
-            logits = self.check([token] + guess, len(lookup.tokens) - 1)
+            pick = self.picker(self.check([token] + guess, len(lookup.tokens) - 1))
             hits = 0
-            token = self.pick(logits[0])
+            token = pick(0)
             while hits < len(guess) and token == guess[hits] and token not in eos:
                 yield token
                 lookup.add(token)
                 left -= 1
                 hits += 1
-                token = self.pick(logits[hits])
+                token = pick(hits)
 
             self.steps += 1
             self.guessed += len(guess)
@@ -127,7 +134,7 @@ class SpeculativeDecoder:
             if guess and hits == len(guess):
                 level = min(level + 1, len(self.widths) - 1)
             elif guess and hits == 0:
-                level = max(level - 1, 1)
+                level = max(level - 1, narrow)
 
 
 def greedy_speculative(token_ids, weights, config, max_new_tokens):

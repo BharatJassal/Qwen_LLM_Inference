@@ -92,29 +92,33 @@ class DecodeBench:
             t.join()
         return sum(replies, [])
 
-    def rate(self, fn):
-        fn()
-        rates = []
-        for _ in range(self.runs):
-            start = time.perf_counter()
-            tokens = fn()
-            rates.append(len(tokens) / (time.perf_counter() - start))
-        return statistics.median(rates), tokens
-
-    def measure(self, weights, on):
-        layers.USE_ATTENTION_KERNEL = on
-        engine = BatchEngine(weights, self.cfg)
-        return {"One request": self.rate(lambda: self.alone(weights)),
-                "Server, 1 chat": self.rate(lambda: self.served(engine, 1)),
-                "Server, 8 chats": self.rate(lambda: self.served(engine, 8))}
+    def compare(self, fn):
+        """Median tok/s with the kernel off and on, and whether both gave the same tokens."""
+        rates, tokens = {False: [], True: []}, {}
+        # take turns so a warm or busy machine affects both the same, and drop the first round
+        for _ in range(self.runs + 1):
+            for on in (False, True):
+                layers.USE_ATTENTION_KERNEL = on
+                start = time.perf_counter()
+                tokens[on] = fn(on)
+                rates[on].append(len(tokens[on]) / (time.perf_counter() - start))
+        off, on = (statistics.median(rates[key][1:]) for key in (False, True))
+        return off, on, tokens[False] == tokens[True]
 
     def run(self, name, weights):
-        off, on = self.measure(weights, False), self.measure(weights, True)
+        engines = {}
+        for layers.USE_ATTENTION_KERNEL in (False, True):
+            engines[layers.USE_ATTENTION_KERNEL] = BatchEngine(weights, self.cfg)
+        cases = {"One request": lambda on: self.alone(weights),
+                 "Server, 1 chat": lambda on: self.served(engines[on], 1),
+                 "Server, 8 chats": lambda on: self.served(engines[on], 8)}
         print(f"\n| {name} | Off (tok/s) | On (tok/s) | Speedup | Same tokens |\n|---|---|---|---|---|")
-        for case in off:
-            (a, before), (b, after) = off[case], on[case]
-            print(f"| {case} | {a:.1f} | {b:.1f} | {b / a:.2f}x | {'yes' if before == after else 'NO'} |", flush=True)
-        return {case: (off[case][0], on[case][0]) for case in off}
+        results = {}
+        for case, fn in cases.items():
+            off, on, same = self.compare(fn)
+            results[case] = (off, on)
+            print(f"| {case} | {off:.1f} | {on:.1f} | {on / off:.2f}x | {'yes' if same else 'NO'} |", flush=True)
+        return results
 
 
 def main():
@@ -135,8 +139,8 @@ def main():
     with torch.no_grad():
         default = kernels.ATTENTION_THREADS
         best = LayerBench(cfg).run()
-        kernels.ATTENTION_THREADS = best
-        print(f"\nFastest with {best} threads per block, used below. The default in src/kernels.py is {default}.")
+        kernels.ATTENTION_THREADS = default
+        print(f"\nFastest with {best} threads per block. The runs below use {default}, set in src/kernels.py.")
         bench = DecodeBench(ids, cfg, args.new_tokens, args.runs)
         bench.run("FP32", fp32)
         rates = bench.run("INT8", quantize_model(fp32))

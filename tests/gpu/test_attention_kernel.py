@@ -48,6 +48,9 @@ class TestAttentionKernel:
     def test_requests_of_different_lengths(self):
         self.check([0, 5, 511, 64, 17, 1, 300, 33], 1, 512)
 
+    def test_several_tokens_in_several_slots(self):
+        self.check([0, 5, 300], 4, 512)
+
     def test_same_tokens_with_and_without_it(self, model, chat_ids):
         ids = chat_ids(Prompts.UNIT_TESTS)
         outputs = []

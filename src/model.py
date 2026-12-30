@@ -1,6 +1,5 @@
-import torch
-import torch.nn.functional as F
-from src.layers import embedding, rmsnorm, add_rmsnorm, attention, mlp, linear, rope_
+from src.layers import (embedding, rmsnorm, add_rmsnorm, attention, cached_attention, mlp, linear, rope_, rows_and_mask,
+                        use_attention_kernel)
 from src.config import ModelConfig
 
 
@@ -28,29 +27,18 @@ def next_norm(i, config):
 
 
 def decode_step(tok, pos, weights, config, k_cache, v_cache, cos_table, sin_table, positions):
-    # each cache slot takes W tokens in a row: 1 when decoding normally, more when checking guesses
-    S, slots = tok.shape[0], k_cache.shape[1]
-    W = S // slots
     H, KV, D = config.num_attention_heads, config.num_key_value_heads, config.head_dim
     eps = config.rms_norm_eps
-    rows = torch.arange(slots, device=tok.device)[:, None].expand(slots, W).reshape(S)
-    future = (positions[None, :] > pos[:, None]).view(slots, 1, W, 1, -1)
 
     x = embedding(tok, weights["model.embed_tokens.weight"])
+    # only the PyTorch version needs these, the kernel stops at each token's own position
+    plain = None if use_attention_kernel(x, D) else rows_and_mask(pos, positions, k_cache.shape[1])
     h = rmsnorm(x, weights["model.layers.0.input_layernorm.weight"], eps)
     for i in range(config.num_hidden_layers):
         p = f"model.layers.{i}."
         qkv = linear(h, weights, p + "self_attn.qkv_proj.weight", weights[p + "self_attn.qkv_proj.bias"])
         rope_(qkv, cos_table, sin_table, pos, H + KV, D)
-        q, k, v = qkv.split([H * D, KV * D, KV * D], dim=-1)
-        q = q.reshape(slots, W, KV, H // KV, D).transpose(1, 2).reshape(slots, KV, W * H // KV, D)
-        k, v = k.reshape(S, KV, D), v.reshape(S, KV, D)
-        k_cache[i][rows, :, pos] = k
-        v_cache[i][rows, :, pos] = v
-
-        scores = (q @ k_cache[i].transpose(-2, -1) / (D ** 0.5)).view(slots, KV, W, H // KV, -1)
-        probs = F.softmax(scores.masked_fill(future, float("-inf")), dim=-1).view(slots, KV, W * H // KV, -1)
-        attn = (probs @ v_cache[i]).view(slots, KV, W, H // KV, D).transpose(1, 2).reshape(S, 1, H * D)
+        attn = cached_attention(qkv, k_cache[i], v_cache[i], pos, H, plain)
         x, h = add_rmsnorm(x, linear(attn, weights, p + "self_attn.o_proj.weight"),
                            weights[p + "post_attention_layernorm.weight"], eps)
         x, h = add_rmsnorm(x, mlp(h, weights, i), weights[next_norm(i, config)], eps)

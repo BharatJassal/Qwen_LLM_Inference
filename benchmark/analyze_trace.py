@@ -11,7 +11,7 @@ COLORS = {"weight matmuls": "#4e79a7", "attention (QK, softmax, AV)": "#f28e2b",
 def category(kernel):
     if "int8_gemv" in kernel or "gemv2T" in kernel:
         return "weight matmuls"
-    if "gemm" in kernel or "softmax" in kernel:
+    if "gemm" in kernel or "softmax" in kernel or "attention" in kernel:
         return "attention (QK, softmax, AV)"
     return "small ops (norm, RoPE, add...)"
 

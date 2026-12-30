@@ -58,7 +58,7 @@ def decode_graph(weights):
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         step()
-    # decode_step attends over the whole preallocated cache, so all of it is read every step
+    # upper limit: the attention kernel only reads the filled part of the cache
     kv_bytes = 2 * k_cache.numel() * k_cache.element_size()
     return graph, pos, kv_bytes
 

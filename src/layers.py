@@ -5,10 +5,14 @@ from src.quantize import get_weight
 from src import kernels
 
 USE_FUSED = True
+USE_ATTENTION_KERNEL = True
 
 
 def use_kernels(x):
     return USE_FUSED and x.is_cuda and kernels.available()
+
+def use_attention_kernel(x, head_dim):
+    return USE_ATTENTION_KERNEL and head_dim == kernels.HEAD_DIM and use_kernels(x)
 
 def linear(x, weights, key, bias=None):
     w = weights[key]
@@ -126,6 +130,30 @@ def attention(x, weights, layer_idx, config, layer_cache=None):
     )
 
     return out, new_layer_cache
+
+def rows_and_mask(pos, positions, slots):
+    S, W = len(pos), len(pos) // slots
+    rows = torch.arange(slots, device=pos.device)[:, None].expand(slots, W).reshape(S)
+    future = (positions[None, :] > pos[:, None]).view(slots, 1, W, 1, -1)
+    return rows, future
+
+def cached_attention(qkv, k_cache, v_cache, pos, heads, plain=None):
+    """Attention for new tokens. Every cache slot gets the same number of them, at positions in a row."""
+    if plain is None:
+        return kernels.attention(qkv, k_cache, v_cache, pos)
+
+    rows, future = plain
+    S = len(pos)
+    slots, KV, _, D = k_cache.shape
+    W, group = S // slots, heads // KV
+    q, k, v = qkv.split([heads * D, KV * D, KV * D], dim=-1)
+    q = q.reshape(slots, W, KV, group, D).transpose(1, 2).reshape(slots, KV, W * group, D)
+    k_cache[rows, :, pos] = k.reshape(S, KV, D)
+    v_cache[rows, :, pos] = v.reshape(S, KV, D)
+
+    scores = (q @ k_cache.transpose(-2, -1) / (D ** 0.5)).view(slots, KV, W, group, -1)
+    probs = F.softmax(scores.masked_fill(future, float("-inf")), dim=-1).view(slots, KV, W * group, -1)
+    return (probs @ v_cache).view(slots, KV, W, group, D).transpose(1, 2).reshape(S, 1, heads * D)
 
 def mlp(x, weights, layer_idx):
     hidden = silu_mul(linear(x, weights, f"model.layers.{layer_idx}.mlp.gate_up_proj.weight"))

@@ -4,7 +4,9 @@ import torch
 from torch.utils.cpp_extension import load
 
 MAX_BATCH = 8
-SOURCES = ["bindings.cpp", "int8_gemv_ext.cu", "fused_ops.cu"]
+HEAD_DIM = 64
+ATTENTION_THREADS = 512
+SOURCES = ["bindings.cpp", "int8_gemv_ext.cu", "fused_ops.cu", "attention.cu"]
 _ext = None
 _failed = False
 
@@ -36,3 +38,6 @@ def rope_(x, cos_table, sin_table, pos, heads, head_dim):
 
 def silu_mul(gate_up):
     return _load().silu_mul(gate_up.contiguous())
+
+def attention(qkv, k_cache, v_cache, pos):
+    return _load().attention(qkv.contiguous(), k_cache, v_cache, pos, ATTENTION_THREADS)

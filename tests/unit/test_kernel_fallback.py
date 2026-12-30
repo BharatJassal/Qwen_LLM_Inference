@@ -1,5 +1,5 @@
 import pytest
-from src import kernels
+from src import kernels, layers
 
 
 class TestKernelFallback:
@@ -24,3 +24,17 @@ class TestKernelFallback:
         for _ in range(3):
             kernels.available()
         assert self.builds == 1
+
+
+class TestAttentionKernelSwitch:
+    @pytest.fixture(autouse=True)
+    def working_kernels(self, monkeypatch):
+        monkeypatch.setattr(layers, "use_kernels", lambda x: True)
+
+    def test_only_used_for_its_head_size(self):
+        assert layers.use_attention_kernel(None, 64)
+        assert not layers.use_attention_kernel(None, 128)
+
+    def test_can_be_switched_off(self, monkeypatch):
+        monkeypatch.setattr(layers, "USE_ATTENTION_KERNEL", False)
+        assert not layers.use_attention_kernel(None, 64)

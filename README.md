@@ -323,7 +323,7 @@ out = greedy_graph(ids.to("cuda"), weights, cfg, max_new_tokens=50)
 print(tok.decode(out[0]))
 ```
 
-**CUDA kernels** (`cuda/bindings.cpp`, `int8_gemv_ext.cu`, `fused_ops.cu`) compile on first use and need the CUDA Toolkit 12.6, a C++ compiler and `ninja`. If the build fails, they fall back to PyTorch with a warning: INT8 dequantizes, fused ops use PyTorch, and the app serves FP32. On Windows, run from a VS developer shell:
+**CUDA kernels** (`cuda/bindings.cpp`, `int8_gemv_ext.cu`, `fused_ops.cu`, `attention.cu`) compile on first use and need the CUDA Toolkit 12.6, a C++ compiler and `ninja`. If the build fails, they fall back to PyTorch with a warning: INT8 dequantizes, fused ops use PyTorch, and the app serves FP32. On Windows, run from a VS developer shell:
 
 ```powershell
 & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\2022\BuildTools\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
@@ -347,6 +347,7 @@ Run any of these with `python -m <name>`:
 | `benchmark.bench_quality` | what 8 bit costs here vs llama.cpp Q8_0, both scored on WikiText 2. Runs on a CPU, needs `brew install llama.cpp` and `requirements-dev.txt` |
 | `benchmark.bench_int8_speed` | FP32 and INT8 decode, with and without CUDA graphs |
 | `benchmark.bench_int8_batch` | kernel at batch 1 to 8 vs dequantize and cuBLAS |
+| `benchmark.bench_attention` | attention kernel on and off, per layer and end to end, draws `attention.svg` |
 | `benchmark.bench_speculative` | speculative decoding on and off, per kind of prompt, draws `speculative.svg` |
 | `benchmark.bench_batching` | batched vs one at a time throughput |
 | `benchmark.bench_app` | server load test, 200 requests per level, p50 / p95 / p99 to first token and full reply |

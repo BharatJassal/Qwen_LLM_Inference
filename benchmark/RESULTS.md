@@ -315,3 +315,29 @@ bench_quality on a MacBook Air: WikiText-2 test set, first 100 windows of 512 to
 
 - The two full precision runs agree to 0.02%, so the scoring matches.
 - Qwen's own FP16 GGUF scored 2% worse than the safetensors on the first 5 windows, so it isn't used here. The speed comparison above did use Qwen's Q8_0 file.
+
+## Predictions for speculative decoding (2026-12-30, before any GPU run)
+
+Nothing in this section is a GPU measurement. `speculation_model` builds the cost of wider steps from the timings above and replays the decoder on real greedy replies, generated on a CPU and saved in `speculation_replies.json`. `bench_break_even` tests it on a GPU.
+
+| Setup | ms per step (measured) | Break-even at width 4 | Break-even at width 8 |
+|---|---|---|---|
+| FP32 | 18.59 | 1.00 | 1.05 |
+| + graph | 9.43 | 1.04 | 1.46 |
+| + INT8 | 5.18 | 1.36 | 1.94 |
+| + fusion | 3.36 | 1.55 | 2.45 |
+
+Predicted speedup from speculation, widths 1, 4, 8, one request:
+
+| Setup | Edit code | Fix a text | Summarize | Question | Writing |
+|---|---|---|---|---|---|
+| FP32 | 5.22x | 3.82x | 1.74x | 1.04x | 1.81x |
+| + graph | 4.18x | 3.25x | 1.64x | 1.04x | 1.72x |
+| + INT8 | 3.36x | 2.73x | 1.51x | 1.01x | 1.22x |
+| + fusion | 2.79x | 2.35x | 1.40x | 1.00x | 1.19x |
+
+- Speculation gains less on a faster engine, but no prompt is predicted to become slower. The decoder only guesses after a 4 token match and takes normal steps otherwise, so a prompt with nothing to copy loses almost nothing.
+- Multiplying the separate gains for Edit code (5.53x from the engine, 5.22x from speculation) gives 28.9x. The prediction for both together is 15.4x.
+- FP32 and INT8 wrote different replies for Question and Writing, so those columns also change text between rows 2 and 3.
+- The only check on an older measurement is FP32, 1 to 8 slots at 256 positions: 13.77 ms predicted, 14.00 measured, the extra time 5% low.
+- Not measured and estimated: the output layer above one vector, and the new attention kernel.

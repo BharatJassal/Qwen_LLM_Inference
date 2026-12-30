@@ -43,6 +43,7 @@ class SpeculativeDecoder:
         self.top_p = top_p
         self.ngram = ngram
         self.widths = widths
+        self.use_graphs = True
         self.steps = self.guessed = self.accepted = 0
 
     def picker(self, logits):
@@ -93,7 +94,7 @@ class SpeculativeDecoder:
         padded = tokens + [0] * (self.widths[-1] - len(tokens))
         places = list(range(start, start + self.widths[-1]))
         self.tok_pos.copy_(torch.tensor([padded, places]))
-        if not self.tok_pos.is_cuda:
+        if not (self.use_graphs and self.tok_pos.is_cuda):
             return self.step(width)
         if width not in self.graphs:
             self.graphs[width] = self.capture(width)

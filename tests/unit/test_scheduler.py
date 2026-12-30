@@ -2,7 +2,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 import torch
 from src import batching
-from src.batching import BatchEngine, shared_prefix
+from src.batching import BatchEngine, QueueFull, shared_prefix
 
 
 class SteppedEngine(BatchEngine):
@@ -79,6 +79,17 @@ class TestChunkedPrefill:
         engine.tick()
         assert long.count >= 1
 
+    @pytest.mark.parametrize("earlier", [[50, 50, 50], [6, 50]], ids=["unused slot", "reused slot"])
+    def test_other_requests_do_not_write_into_a_prompt_being_loaded(self, make, no_eos, earlier):
+        engine = make(chunk=8, reuse=False)
+        for seed, max_tokens in enumerate(earlier):
+            engine.submit(random_prompt(5, seed=seed), max_tokens, 0.0, 1.0)
+            engine.tick(4)
+        prompt = random_prompt(64, seed=9)
+        long = engine.submit(prompt, 5, 0.0, 1.0)
+        engine.tick(15)
+        assert list(long) == no_eos.reply(prompt, 5)
+
     def test_prompts_are_finished_in_order_of_arrival(self, make):
         engine = make(chunk=8)
         first, second = (engine.submit(random_prompt(16, seed=s), 5, 0.0, 1.0) for s in range(2))
@@ -131,6 +142,13 @@ class TestLimits:
     def test_a_request_that_fills_the_slot_exactly(self, make, no_eos):
         prompt = random_prompt(100)
         assert make().run(prompt, 28) == no_eos.reply(prompt, 28)
+
+    def test_full_queue_is_refused(self, make):
+        engine = make(max_waiting=2)
+        for _ in range(2):
+            engine.submit(random_prompt(5), 5, 0.0, 1.0)
+        with pytest.raises(QueueFull):
+            engine.submit(random_prompt(5), 5, 0.0, 1.0)
 
     @pytest.mark.parametrize("ticks", [1, 5], ids=["during prefill", "during decode"])
     def test_cancelled_request_frees_its_slot(self, make, ticks):

@@ -1,9 +1,15 @@
 import queue
 import threading
+import time
 import torch
+from src import metrics
 from src.model import forward, decode_step
 from src.layers import rope_tables
 from src.generate import sample
+
+
+class QueueFull(Exception):
+    pass
 
 
 class Request:
@@ -17,6 +23,7 @@ class Request:
         self.last = None
         self.cancelled = False
         self.finish_reason = None
+        self.arrived = self.last_time = time.perf_counter()
 
     def __iter__(self):
         return self
@@ -38,6 +45,11 @@ class Request:
         return sample(logits, self.temperature, self.top_p).reshape(())
 
     def send(self, token):
+        now = time.perf_counter()
+        metric = metrics.token_gap if self.count else metrics.first_token
+        metric.observe(now - self.last_time)
+        metrics.generated_tokens.inc()
+        self.last_time = now
         self.last = token
         self.count += 1
         self.out.put(token)
@@ -53,7 +65,7 @@ def shared_prefix(a, b):
 
 
 class BatchEngine:
-    def __init__(self, weights, config, slots=8, max_len=2048, chunk=256, reuse=True):
+    def __init__(self, weights, config, slots=8, max_len=2048, chunk=256, reuse=True, max_waiting=64):
         self.weights = weights
         self.config = config
         self.max_len = max_len
@@ -61,7 +73,7 @@ class BatchEngine:
         self.reuse = reuse
         self.device = weights["model.norm.weight"].device
         self.slots = [None] * slots
-        self.waiting = queue.Queue()
+        self.waiting = queue.Queue(max_waiting)
 
         # the tokens whose keys and values each slot holds, kept after a request ends so others can reuse them
         self.tokens = [[] for _ in range(slots)]
@@ -115,7 +127,12 @@ class BatchEngine:
         if ids.shape[1] + max_tokens > self.max_len:
             raise ValueError(f"prompt plus max_tokens must fit in {self.max_len} tokens")
         req = Request(ids[0].tolist(), max_tokens, temperature, top_p)
-        self.waiting.put(req)
+        try:
+            self.waiting.put_nowait(req)
+        except queue.Full:
+            metrics.requests.labels("rejected").inc()
+            raise QueueFull(f"{self.waiting.maxsize} requests are already waiting") from None
+        self.report()
         return req
 
     def finish(self, slot, reason, item=None):
@@ -126,6 +143,8 @@ class BatchEngine:
         self.pos[slot] = self.parked
         self.clock += 1
         self.used[slot] = self.clock
+        metrics.requests.labels(reason).inc()
+        self.report()
 
     def advance(self, slot, token):
         req = self.slots[slot]
@@ -161,6 +180,8 @@ class BatchEngine:
         if source is not None and source != slot:
             self.copy(source, slot, n)
         self.tokens[slot] = prompt[:n]
+        metrics.prompt_tokens.labels("cache").inc(n)
+        metrics.prompt_tokens.labels("computed").inc(len(prompt) - n)
         return slot
 
     def admit(self):
@@ -168,11 +189,16 @@ class BatchEngine:
             try:
                 req = self.waiting.get(block=not any(self.slots))
             except queue.Empty:
-                return
-            if not req.cancelled:
-                self.clock += 1
-                req.arrived = self.clock
-                self.slots[self.claim(req.prompt)] = req
+                break
+            if req.cancelled:
+                metrics.requests.labels("cancelled").inc()
+                continue
+            self.slots[self.claim(req.prompt)] = req
+        self.report()
+
+    def report(self):
+        metrics.waiting.set(self.waiting.qsize())
+        metrics.running.set(sum(r is not None for r in self.slots))
 
     def prefilled(self, slot):
         return len(self.tokens[slot]) >= len(self.slots[slot].prompt)

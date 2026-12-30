@@ -23,7 +23,7 @@ flowchart TB
     U["chat UI"] -- "HTTP, streamed tokens" --> A["FastAPI app"]
     A --> E["BatchEngine<br/>8 KV cache slots"]
     L --> E
-    E -- "new request" --> P["prefill<br/>whole prompt in one pass"]
+    E -- "new request" --> P["prefill<br/>in chunks, shared prefixes reused"]
     E -- "every step:<br/>one CUDA graph replay" --> layer
     subgraph layer["decode step, x24 layers"]
         direction LR
@@ -230,11 +230,14 @@ FP32 went from 9.431 to 7.607 ms per step. In the trace, one layer dropped from 
 
 ## Serving and continuous batching
 
-A FastAPI app streams tokens to a browser chat UI. On a GPU, requests go through [`BatchEngine`](src/batching.py), with INT8 weights when the kernels build and FP32 otherwise. On CPU, a lock runs them one at a time.
+A FastAPI app streams tokens to a browser chat UI. Requests go through [`BatchEngine`](src/batching.py), with INT8 weights when the kernels build and FP32 otherwise.
 
-- A background thread owns the GPU. Each request gets a slot in a preallocated KV cache (8 slots, 2048 tokens each), is prefilled alone, then joins the batch at the next step. Finished or disconnected requests free their slot immediately.
+- A background thread owns the GPU. Each request gets a slot in a preallocated KV cache (8 slots, 2048 tokens each), is prefilled in chunks between decode steps so a long prompt doesn't stall the others, then joins the batch. Finished or disconnected requests free their slot immediately.
+- A finished slot keeps its keys and values. A new prompt that starts the same way (the next turn of a chat, a shared document) copies them and only computes the rest.
 - Each step is one CUDA graph replay of the same batched `decode_step` as the single-request path, captured at startup for 1, 2, 4 and 8 requests.
 - Each request keeps its own temperature and top-p.
+- `/v1/chat/completions` works with the OpenAI client. When 64 requests are already waiting, new ones get a 429.
+- `/metrics` exports time to first token, token gaps, queue depth and prefix cache hits. `docker compose up` in [`monitoring`](monitoring) starts the engine with Prometheus and a Grafana dashboard on port 3000.
 
 Combined throughput, 100 greedy tokens per request, median of 3 ([`bench_batching`](benchmark/bench_batching.py)):
 
@@ -335,6 +338,7 @@ Run any of these with `python -m <name>`:
 | `benchmark.bench_int8_batch` | kernel at batch 1 to 8 vs dequantize and cuBLAS |
 | `benchmark.bench_batching` | batched vs one at a time throughput |
 | `benchmark.bench_app` | server load test, 200 requests per level, p50 / p95 / p99 to first token and full reply |
+| `benchmark.bench_prefill` | pauses in running chats when long prompts arrive, prefix cache speedup, draws `prefill.svg` |
 | `benchmark.bench_bandwidth` | achieved bandwidth per step and time per kernel group |
 | `benchmark.bench_baselines [llama-bench.exe model.gguf]` | Hugging Face, llama.cpp and this engine, draws `baselines.svg` |
 | `benchmark.profile_trace` + `analyze_trace` | nvprof timeline, per-projection table, `timeline.svg` and `fusion.svg` |

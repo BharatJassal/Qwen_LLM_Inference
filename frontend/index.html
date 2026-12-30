@@ -9,14 +9,17 @@
 <body>
   <div class="container">
     <header>
-      <h1>Qwen2.5-0.5B</h1>
-      <p class="subtitle">From-scratch inference engine · raw weights, hand-written transformer</p>
+      <div>
+        <h1>Qwen2.5-0.5B</h1>
+        <p class="subtitle">From-scratch inference engine, raw weights, hand-written transformer</p>
+      </div>
+      <button id="reset" class="quiet" type="button">New chat</button>
     </header>
 
     <div class="controls">
       <label class="control">
         Max tokens
-        <input type="number" id="maxTokens" value="100" min="1" max="500">
+        <input type="number" id="maxTokens" value="200" min="1" max="1500">
       </label>
       <label class="control">
         Temperature
@@ -30,11 +33,13 @@
       </label>
     </div>
 
-    <textarea id="prompt" rows="3" placeholder="Ask something...">What is the capital of Canada?</textarea>
-    <button id="send">Generate</button>
+    <div id="chat" class="chat" aria-live="polite"></div>
 
-    <div id="output" class="output"></div>
-    <div id="status" class="status"></div>
+    <form id="form">
+      <textarea id="prompt" rows="2" aria-label="Message" placeholder="Ask something. Enter sends, Shift+Enter adds a line.">How does a KV cache speed up decoding?</textarea>
+      <button id="send">Send</button>
+    </form>
+    <div id="status" class="status" role="status"></div>
   </div>
 
   <script src="app.js"></script>

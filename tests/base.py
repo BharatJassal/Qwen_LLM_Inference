@@ -54,7 +54,7 @@ class ByteTokenizer:
         return encoding
 
     def apply_chat_template(self, messages, tokenize, add_generation_prompt):
-        return messages[0]["content"]
+        return "".join(m["content"] for m in messages)
 
     def decode(self, ids, skip_special_tokens=False):
         return bytes(int(i) for i in ids if i < 256).decode("utf-8", errors="replace")

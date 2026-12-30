@@ -6,6 +6,7 @@
   --muted: #8b90a0;
   --accent: #6d78d6;
   --accent-hover: #7f8ae0;
+  --user: #343b6e;
 }
 
 * { box-sizing: border-box; }
@@ -24,7 +25,13 @@ body {
   margin: 0 auto;
 }
 
-header { margin-bottom: 28px; }
+header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 16px;
+  margin-bottom: 28px;
+}
 
 h1 {
   font-size: 26px;
@@ -87,11 +94,6 @@ textarea {
   resize: vertical;
 }
 
-textarea:focus, .control input:focus {
-  outline: none;
-  border-color: var(--accent);
-}
-
 button {
   margin-top: 12px;
   padding: 10px 24px;
@@ -108,19 +110,52 @@ button {
 button:hover:not(:disabled) { background: var(--accent-hover); }
 button:disabled { opacity: 0.5; cursor: default; }
 
-.output {
-  margin-top: 20px;
-  padding: 18px;
-  background: var(--surface);
+.quiet {
+  margin-top: 0;
+  padding: 6px 14px;
+  background: none;
   border: 1px solid var(--border);
-  border-radius: 10px;
-  min-height: 80px;
-  white-space: pre-wrap;
-  font-size: 15px;
+  color: var(--text);
+  font-size: 13px;
+  white-space: nowrap;
 }
 
-.output:empty::before {
-  content: "Response will appear here...";
+button.quiet:hover:not(:disabled) { background: var(--surface); }
+
+button:focus-visible, textarea:focus-visible, input:focus-visible {
+  outline: 2px solid var(--accent-hover);
+  outline-offset: 2px;
+}
+
+.chat {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.message {
+  max-width: 85%;
+  padding: 10px 14px;
+  border-radius: 10px;
+  font-size: 15px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.user {
+  align-self: flex-end;
+  background: var(--user);
+}
+
+.assistant {
+  align-self: flex-start;
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+.assistant:empty::before {
+  content: "...";
   color: var(--muted);
 }
 

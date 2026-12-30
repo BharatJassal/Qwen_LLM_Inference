@@ -4,9 +4,12 @@ import torch
 from torch.utils.cpp_extension import load, _get_build_directory
 
 MAX_BATCH = 8
+# Above this many rows, layers.linear expands the weights and uses cuBLAS. An estimate, not measured yet:
+# benchmark/bench_int8_prompt.py finds the right value for a GPU.
+MAX_GEMM_BATCH = 64
 HEAD_DIM = 64
 ATTENTION_THREADS = 512
-SOURCES = ["bindings.cpp", "int8_gemv_ext.cu", "fused_ops.cu", "attention.cu"]
+SOURCES = ["bindings.cpp", "int8_gemv_ext.cu", "int8_gemm.cu", "fused_ops.cu", "attention.cu"]
 _ext = None
 _failed = False
 
@@ -29,6 +32,13 @@ def available():
 
 def int8_gemv(w_int8, scales, x, bias=None):
     return _load().int8_gemv(w_int8, scales.reshape(-1), x, bias)
+
+def int8_gemm(w_int8, scales, x, bias=None):
+    return _load().int8_gemm(w_int8, scales.reshape(-1), x, bias)
+
+def int8_matmul(w_int8, scales, x, bias=None):
+    run = int8_gemv if x.shape[0] <= MAX_BATCH else int8_gemm
+    return run(w_int8, scales, x, bias)
 
 def rmsnorm(x, weight, eps):
     return _load().rmsnorm(x.contiguous(), weight, eps)[0]

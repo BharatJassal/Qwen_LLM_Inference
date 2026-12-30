@@ -18,8 +18,8 @@ def linear(x, weights, key, bias=None):
     w = weights[key]
     n = x.shape[0] * x.shape[1]
 
-    if isinstance(w, tuple) and n <= kernels.MAX_BATCH and use_kernels(x):
-        y = kernels.int8_gemv(w[0], w[1], x.reshape(n, -1).contiguous(), bias)
+    if isinstance(w, tuple) and n <= kernels.MAX_GEMM_BATCH and use_kernels(x):
+        y = kernels.int8_matmul(w[0], w[1], x.reshape(n, -1).contiguous(), bias)
         return y.view(x.shape[0], x.shape[1], -1)
 
     return F.linear(x, get_weight(weights, key), bias)

@@ -301,3 +301,17 @@ bench_baselines: "Write a story about the ocean." chat prompt, 300 new tokens, g
 - HF FP16 is no faster than FP32: at ~14 ms per token the GPU mostly waits on Python, so halving the bytes changes nothing. Pascal also runs FP16 math at 1/64 rate.
 - llama-bench with 32 tokens instead of 300 gives 204 tok/s: attention over a longer context costs more per token.
 - llama.cpp was not profiled, so the gap is measured, not explained. Q8_0 stores an FP16 scale per 32 weights (8.5 bits per weight) and an untied output matrix; this engine uses one scale per row.
+
+## Quality vs llama.cpp Q8_0 (2026-12-30)
+
+bench_quality on a MacBook Air: WikiText-2 test set, first 100 windows of 512 tokens, the second half of each window scored (25,500 tokens), as llama-perplexity does. The llama.cpp files are converted from the same safetensors this engine loads, and llama.cpp is the Homebrew build.
+
+| Setup | Size | Perplexity | Cost of 8 bit |
+|---|---|---|---|
+| This engine, FP32 | 1885 MB | 15.2894 | |
+| This engine, INT8 | 473 MB | 15.2612 | -0.19% |
+| llama.cpp, FP16 | 948 MB | 15.2924 | |
+| llama.cpp, Q8_0 | 506 MB | 15.3174 | +0.16% |
+
+- The two full precision runs agree to 0.02%, so the scoring matches.
+- Qwen's own FP16 GGUF scored 2% worse than the safetensors on the first 5 windows, so it isn't used here. The speed comparison above did use Qwen's Q8_0 file.

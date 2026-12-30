@@ -230,6 +230,17 @@ FP32 went from 9.431 to 7.607 ms per step. In the trace, one layer dropped from 
 - Hugging Face is the same speed in FP16 and FP32: at ~14 ms per token it is launch-bound, not memory-bound.
 - llama.cpp is more general and faster at processing prompts. Its Q8_0 format stores an FP16 scale per 32 weights and an untied output matrix.
 
+The speed doesn't come from cruder rounding. Perplexity on the first 100 windows of WikiText-2, 512 tokens each, with both engines running the same weights ([`bench_quality`](benchmark/bench_quality.py)):
+
+| Setup | Size | Perplexity | Cost of 8 bit |
+|---|---|---|---|
+| This engine, FP32 | 1885 MB | 15.2894 | |
+| This engine, INT8 | 473 MB | 15.2612 | -0.19% |
+| llama.cpp, FP16 | 948 MB | 15.2924 | |
+| llama.cpp, Q8_0 | 506 MB | 15.3174 | +0.16% |
+
+Both changes are under 0.2%, too small to say either one is more accurate.
+
 ## Serving and continuous batching
 
 A FastAPI app streams tokens to a browser chat UI. On a GPU, requests go through [`BatchEngine`](src/batching.py), with INT8 weights when the kernels build and FP32 otherwise. On CPU, a lock runs them one at a time.

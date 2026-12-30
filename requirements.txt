@@ -8,3 +8,4 @@ uvicorn
 httpx
 ninja
 setuptools
+prometheus_client

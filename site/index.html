@@ -5,20 +5,27 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Qwen LLM Inference by Bharat Jassal</title>
   <meta name="description" content="An LLM inference engine written from scratch in PyTorch and CUDA. 285 tokens per second on a GTX 1080 Ti, 1.4x llama.cpp.">
-  <link rel="preload" href="archivo.woff2" as="font" type="font/woff2" crossorigin>
+  <meta name="theme-color" content="#ebeae5">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="preload" href="fonts/newsreader.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
+  <nav aria-label="Site">
+    <a class="name" href="https://bharatjassal.github.io/">Bharat Jassal</a>
+    <a class="button" href="https://github.com/BharatJassal/Qwen_LLM_Inference">GitHub</a>
+  </nav>
+
   <header>
     <h1>The same 300 tokens, written by four engines</h1>
-    <p>I wrote an LLM inference engine from scratch in PyTorch and CUDA. On a GTX 1080 Ti it runs Qwen2.5-0.5B 1.4x faster than llama.cpp. This race plays at the speeds I measured.</p>
-    <p class="actions">
-      <button id="replay" type="button">Run the race again</button>
-      <a href="https://github.com/BharatJassal/Qwen_LLM_Inference">See the code on GitHub</a>
-    </p>
+    <p>I wrote an LLM inference engine from scratch in PyTorch and CUDA. On a GTX 1080 Ti it runs Qwen2.5-0.5B <span class="figure">1.4x faster than llama.cpp</span>. This race plays at the speeds I measured.</p>
   </header>
 
   <main>
+    <div class="bar-head">
+      <p>300 tokens, one request, played back in real time</p>
+      <button id="replay" type="button">Replay</button>
+    </div>
     <section id="race" class="race" aria-label="Decode speed race"></section>
     <p class="note">Each block stands for one token. Speeds are medians of 3 runs with one request at a time. llama.cpp ran its Q8_0 format, which is also 8 bit but keeps a finer scale than mine. <a href="https://github.com/BharatJassal/Qwen_LLM_Inference/blob/main/benchmark/bench_baselines.py">Benchmark script</a></p>
 
@@ -30,13 +37,13 @@
 
     <section class="traces">
       <h2>What one token looks like on the GPU</h2>
-      <p>Both charts come from nvprof traces. Colored bars are kernels running and gray is the GPU doing nothing.</p>
+      <p>Both charts come from nvprof traces. Black, orange and dark gray are kernels running. The pale stretches are the GPU doing nothing.</p>
       <figure>
-        <div class="scroll" tabindex="0" role="region" aria-label="Timeline chart"><img src="charts/timeline.svg" width="1000" height="380" alt="Timeline of one INT8 decode step. Without a CUDA graph the GPU is mostly idle. With the graph the kernels run back to back."></div>
+        <div class="scroll" tabindex="0" role="region" aria-label="Timeline chart"><img src="charts/timeline.svg" width="1000" height="320" alt="Timeline of one INT8 decode step. Without a CUDA graph the GPU is mostly idle. With the graph the kernels run back to back."></div>
         <figcaption>Recording a step once as a CUDA graph and replaying it removes most of the gaps.</figcaption>
       </figure>
       <figure>
-        <div class="scroll" tabindex="0" role="region" aria-label="Fusion chart"><img src="charts/fusion.svg" width="1000" height="380" alt="Timeline of one decode step before and after merging small operations into larger kernels."></div>
+        <div class="scroll" tabindex="0" role="region" aria-label="Fusion chart"><img src="charts/fusion.svg" width="1000" height="320" alt="Timeline of one decode step before and after merging small operations into larger kernels."></div>
         <figcaption>Merging small operations took one layer from 44 kernels to 16.</figcaption>
       </figure>
     </section>

@@ -1,8 +1,8 @@
 const TOKENS = 300;
 const ENGINES = [
-  { name: "My engine", format: "INT8", rate: 285.1, mine: true },
+  { name: "My engine", format: "INT8", rate: 285.1, tone: "best" },
   { name: "llama.cpp", format: "Q8_0", rate: 198.4 },
-  { name: "My engine", format: "FP32", rate: 130.4, mine: true },
+  { name: "My engine", format: "FP32", rate: 130.4, tone: "mine" },
   { name: "Hugging Face", format: "FP16", rate: 72.2 },
 ];
 const STEPS = [
@@ -21,10 +21,10 @@ function el(tag, className, text) {
 }
 
 class Lane {
-  constructor({ name, format, rate, mine }) {
+  constructor({ name, format, rate, tone }) {
     this.rate = rate;
     this.shown = 0;
-    this.root = el("article", mine ? "lane mine" : "lane");
+    this.root = el("article", tone ? `lane ${tone}` : "lane");
     const title = el("h3", "", name);
     const tokens = el("div", "tokens");
     tokens.setAttribute("aria-hidden", "true");
@@ -37,7 +37,7 @@ class Lane {
     });
     tokens.append(...this.blocks);
     this.time = el("p", "time");
-    this.root.append(title, el("span", "format", format), tokens, this.time, el("p", "rate", `${Math.round(rate)} tokens per second`));
+    this.root.append(title, el("span", "format", format), tokens, this.time, el("p", "rate", `${rate.toFixed(1)} tok/s`));
   }
 
   get duration() {

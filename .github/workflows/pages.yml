@@ -22,7 +22,14 @@ jobs:
       url: ${{ steps.deploy.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
-      - run: mkdir site/charts && cp benchmark/timeline.svg benchmark/fusion.svg site/charts/
+      - name: Copy the charts in the site's colors
+        run: |
+          mkdir site/charts
+          for chart in timeline fusion; do
+            sed -e 's/fill="white"/fill="#ebeae5"/' -e 's/#4e79a7/#141413/g' -e 's/#59a14f/#e0501d/g' \
+              -e 's/#f28e2b/#7d7a72/g' -e 's/#e6e6e6/#dad8d0/g' -e 's/#555/#63615a/g' \
+              -e 's/viewBox="0 0 1000 380"/viewBox="0 0 1000 320"/' "benchmark/$chart.svg" > "site/charts/$chart.svg"
+          done
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:

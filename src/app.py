@@ -59,6 +59,8 @@ async def invalid_request(request, error):
 
 @app.get("/")
 async def root():
+    if engine.failed:
+        raise HTTPException(status_code=503, detail="the engine stopped after an error")
     return {"status": "alive"}
 
 

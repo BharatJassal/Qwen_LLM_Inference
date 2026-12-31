@@ -308,6 +308,12 @@ class TestOperations:
     def test_health(self, client):
         assert client.get("/").json() == {"status": "alive"}
 
+    def test_health_check_fails_once_the_engine_stops(self, client, module):
+        module.engine.stop(RuntimeError("the GPU is gone"))
+        response = client.get("/")
+        assert response.status_code == 503
+        assert response.json() == {"detail": "the engine stopped after an error"}
+
     def test_metrics_count_requests_and_tokens(self, client):
         def read():
             lines = client.get("/metrics").text.splitlines()
